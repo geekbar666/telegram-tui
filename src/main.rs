@@ -1537,15 +1537,19 @@ impl App {
         }
     }
 
+    /// where the call panel sits (centered)
+    fn panel_rect(&self, area: Rect) -> Rect {
+        let (w, h) = (50u16.min(area.width.saturating_sub(4)), 16u16.min(area.height.saturating_sub(2)));
+        Rect { x: area.x + (area.width - w) / 2, y: area.y + area.height.saturating_sub(h) / 2, width: w, height: h }
+    }
+
     /// the call window: big picture, name, status, security emojis and the buttons
     fn draw_call_panel(&mut self, f: &mut Frame, grey: Style, bold: Style) {
         let Some(c) = self.call.clone() else { return };
-        let area = f.area();
         let fs = self.picker.font_size();
         let (fw, fh) = (fs.width.max(1) as f64, fs.height.max(1) as f64);
         let (av_r, av_c) = (6u16, ((6.0 * fh / fw).round() as u16).clamp(6, 20));
-        let (w, h) = (50u16.min(area.width.saturating_sub(4)), (av_r + 10).min(area.height.saturating_sub(2)));
-        let rect = Rect { x: area.x + (area.width - w) / 2, y: area.y + area.height.saturating_sub(h) / 2, width: w, height: h };
+        let rect = self.panel_rect(f.area());
         f.render_widget(ratatui::widgets::Clear, rect);
         let title = if c.state == CallState::Ringing { " Incoming call " } else { " Call " };
         let block = Block::bordered().border_style(grey).title(Span::styled(title, bold));
@@ -2603,10 +2607,11 @@ impl App {
                 self.card_hits.push((Rect { x: body.x + bx, y: body.y + (bl - start) as u16, width: bw, height: 1 }, code));
             }
         }
-        let popup_open = self.popup.is_some() || self.profile.is_some() || self.settings.is_some() || self.viewer.is_some() || self.panel_open();
+        let popup_open = self.popup.is_some() || self.profile.is_some() || self.settings.is_some() || self.viewer.is_some();
         // ...only the pictures it actually covers (a picture would paint over it)
         let menu_r = self.menu.as_ref().map(|m| Self::menu_rect(m, f.area()));
-        let covered = |r: Rect| menu_r.is_some_and(|mr| mr.intersects(r));
+        let panel_r = self.panel_open().then(|| self.panel_rect(f.area()));
+        let covered = |r: Rect| menu_r.is_some_and(|mr| mr.intersects(r)) || panel_r.is_some_and(|pr| pr.intersects(r));
         let mut draws: Vec<(Rect, (String, u16, u16))> = vec![];
         let mut crops: Vec<(Rect, String, u16, u16, u16)> = vec![]; // (visible rect, image, cols, rows, rows cut off at the top)
         let mut vids: Vec<(Rect, String, u16, u16, u16)> = vec![]; // same, for playing videos

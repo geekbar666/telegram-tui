@@ -47,6 +47,8 @@ struct Live {
     connected: bool,
     /// signaling that arrived before connect_p2p: handed over right after it
     early: Vec<Vec<u8>>,
+    /// mic + speaker attached (done once, after connecting)
+    media_set: bool,
     asked: Instant,
     ui: CallUi,
 }
@@ -106,8 +108,12 @@ async fn dh(client: &Client) -> Res<DhConfig> {
 }
 
 /// mic, speaker and screen as NTgCalls wants them (first real device; the "Monitor of …" input is not a mic)
+/// the device list, looked up once: asking again during a call (with the GLib loop on for the
+/// screen portal) could block and freeze the call
+static DEVICES: std::sync::OnceLock<Option<ntgcalls::MediaDevices>> = std::sync::OnceLock::new();
+
 fn devices() -> (Option<AudioDescription>, Option<AudioDescription>, Option<String>) {
-    let Ok(d) = NTgCalls::get_media_devices() else { return (None, None, None) };
+    let Some(Some(d)) = DEVICES.get() else { return (None, None, None) };
     let audio = |meta: &str| AudioDescription {
         media_source: MediaSource::Device, sample_rate: 48000, channel_count: 2, input: meta.to_string(),
         keep_open: true, bitrate: None, format: None, max_delay_ms: None,
@@ -158,6 +164,14 @@ pub async fn run(client: Client, mut rx: UnboundedReceiver<CallIn>, tx: Unbounde
     // screen sharing asks Hyprland's portal (D-Bus, through GLib) which screen/window to share;
     // without a running GLib loop that request never comes back and no picker shows up
     log(format!("glib loop: {:?}", NTgCalls::enable_glib_loop(true)));
+    // look the devices up once, off this loop, with a time limit
+    let found = tokio::time::timeout(Duration::from_secs(15), tokio::task::spawn_blocking(|| NTgCalls::get_media_devices().ok())).await;
+    let found = found.ok().and_then(|j| j.ok()).flatten();
+    log(format!("devices: mics {:?}, speakers {:?}, screens {:?}",
+        found.as_ref().map(|d| d.microphone.iter().map(|x| x.name.clone()).collect::<Vec<_>>()),
+        found.as_ref().map(|d| d.speaker.iter().map(|x| x.name.clone()).collect::<Vec<_>>()),
+        found.as_ref().map(|d| d.screen.len())));
+    let _ = DEVICES.set(found);
     let (sig_tx, mut sig_rx) = unbounded_channel::<Vec<u8>>();
     let (conn_tx, mut conn_rx) = unbounded_channel::<bool>();
     let mut live: Option<Live> = None;
@@ -172,7 +186,17 @@ pub async fn run(client: Client, mut rx: UnboundedReceiver<CallIn>, tx: Unbounde
                 }
                 Ok(())
             }
-            Some(ok) = conn_rx.recv() => { log(format!("connection: {}", if ok { "CONNECTED" } else { "failed/closed" })); on_connection(&mut live, ok).await }
+            Some(ok) = conn_rx.recv() => {
+                log(format!("connection: {}", if ok { "CONNECTED" } else { "failed/closed" }));
+                if ok {
+                    if let Some(l) = live.as_mut().filter(|l| l.ui.state != CallState::Active) {
+                        l.ui.state = CallState::Active;
+                        l.ui.since = Some(Instant::now());
+                        let _ = tx.send(Ev::Call(Some(l.ui.clone())));
+                    }
+                }
+                on_connection(&mut live, ok).await
+            }
             _ = tick.tick() => {
                 // nobody picked up within a minute
                 let stale = live.as_ref().is_some_and(|l| l.ui.state == CallState::Calling && l.asked.elapsed() > Duration::from_secs(60));
@@ -212,10 +236,14 @@ async fn on_connection(live: &mut Option<Live>, ok: bool) -> Res<()> {
         if l.ui.state == CallState::Active || l.ui.state == CallState::Connecting { return Err("connection lost".into()); }
         return Ok(());
     }
-    if l.ui.state == CallState::Active { return Ok(()); }
+    if l.media_set { return Ok(()); }
+    l.media_set = true;
     let n = l.ntg.as_ref().ok_or("no engine")?;
-    let r1 = n.set_stream_sources(l.uid, StreamMode::Capture, &capture(l.ui.screen)).await;
-    let r2 = n.set_stream_sources(l.uid, StreamMode::Playback, &playback()).await;
+    let limit = Duration::from_secs(8);
+    let r1 = tokio::time::timeout(limit, n.set_stream_sources(l.uid, StreamMode::Capture, &capture(l.ui.screen))).await
+        .unwrap_or_else(|_| Err(ntgcalls::Error { kind: ntgcalls::ErrorKind::MediaDeviceError, message: "timed out setting the mic".into() }));
+    let r2 = tokio::time::timeout(limit, n.set_stream_sources(l.uid, StreamMode::Playback, &playback())).await
+        .unwrap_or_else(|_| Err(ntgcalls::Error { kind: ntgcalls::ErrorKind::MediaDeviceError, message: "timed out setting the speaker".into() }));
     log(format!("mic → call: {r1:?}, call → speaker: {r2:?}"));
     r1.map_err(e)?;
     r2.map_err(e)?;
@@ -224,9 +252,7 @@ async fn on_connection(live: &mut Option<Live>, ok: bool) -> Res<()> {
         let r = n.mute(l.uid).await;
         log(format!("re-applied mute after connecting: {r:?}"));
     }
-    l.ui.emojis = n.get_emojis_fingerprint(l.uid).await.unwrap_or_default();
-    l.ui.state = CallState::Active;
-    l.ui.since = Some(Instant::now());
+    l.ui.emojis = tokio::time::timeout(Duration::from_secs(3), n.get_emojis_fingerprint(l.uid)).await.ok().and_then(|r| r.ok()).unwrap_or_default();
     Ok(())
 }
 
@@ -280,7 +306,7 @@ async fn handle(client: &Client, live: &mut Option<Live>, m: CallIn, sig: &Unbou
                 _ => return Err("unexpected answer to requestCall".into()),
             };
             *live = Some(Live {
-                uid, id, hash, g_a_hash: vec![], ntg: Some(n), connected: false, early: vec![], asked: Instant::now(),
+                uid, id, hash, g_a_hash: vec![], ntg: Some(n), connected: false, early: vec![], media_set: false, asked: Instant::now(),
                 ui: CallUi { chat: chat_key(pref.id), name, state: CallState::Calling, incoming: false, since: None, muted: false, screen: false, emojis: String::new() },
             });
         }
@@ -293,7 +319,7 @@ async fn handle(client: &Client, live: &mut Option<Live>, m: CallIn, sig: &Unbou
                 }
                 let _ = client.invoke(&tl::functions::phone::ReceivedCall { peer: peer(r.id, r.access_hash) }).await;
                 *live = Some(Live {
-                    uid: r.admin_id, id: r.id, hash: r.access_hash, g_a_hash: r.g_a_hash, ntg: None, connected: false, early: vec![], asked: Instant::now(),
+                    uid: r.admin_id, id: r.id, hash: r.access_hash, g_a_hash: r.g_a_hash, ntg: None, connected: false, early: vec![], media_set: false, asked: Instant::now(),
                     ui: CallUi { chat: chat_key(PeerId::user_unchecked(r.admin_id)), name: String::new(), state: CallState::Ringing, incoming: true, since: None, muted: false, screen: false, emojis: String::new() },
                 });
             }
