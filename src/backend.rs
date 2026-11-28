@@ -451,6 +451,16 @@ fn doc_ext(d: &Document) -> String {
     }.into()
 }
 
+/// which profile photo someone has right now (changes when they set a new one)
+fn photo_id(p: &Peer) -> Option<i64> {
+    match p {
+        Peer::User(u) => u.photo().map(|x| x.photo_id),
+        Peer::Group(g) => g.photo().map(|x| x.photo_id),
+        Peer::Channel(c) => c.photo().map(|x| x.photo_id),
+        Peer::Community(c) => c.photo().map(|x| x.photo_id),
+    }
+}
+
 fn cache_dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/telegram-tui")
 }
@@ -626,7 +636,24 @@ pub async fn run(client: Client, mut rx: UnboundedReceiver<Cmd>, tx: UnboundedSe
                     }
                     Cmd::Avatar(key, peer) | Cmd::BigAvatar(key, peer) => {
                         let big = key.starts_with("avbig:");
+                        // 1. what we saved last time shows up right away
+                        let dir = cache_dir().join("avatars");
+                        let file = dir.join(format!("{}.png", key.replace([':', '/'], "_")));
+                        let idf = file.with_extension("id");
+                        let saved_id = std::fs::read_to_string(&idf).ok().and_then(|t| t.trim().parse::<i64>().ok());
+                        let mut have = false;
+                        if file.exists() {
+                            let f = file.clone();
+                            if let Some(img) = tokio::task::spawn_blocking(move || image::open(f).ok()).await.ok().flatten() {
+                                let _ = tx.send(Ev::Img(key.clone(), Some(img)));
+                                have = true;
+                            }
+                        }
+                        // 2. only download if their photo is different now (or we can't tell and have nothing)
+                        let current = photo_id(&peer);
+                        if have && (current.is_none() || current == saved_id) { return Ok(()); }
                         match peer.photo(big).await {
+                            Ok(None) if have => {}
                             Ok(None) => { let _ = tx.send(Ev::Img(key, None)); } // really has no photo
                             Ok(Some(photo)) => {
                                 let mut it = client.iter_download(&photo);
@@ -636,8 +663,17 @@ pub async fn run(client: Client, mut rx: UnboundedReceiver<Cmd>, tx: UnboundedSe
                                     match it.next().await { Ok(Some(c)) => bytes.extend(c), Ok(None) => break, Err(_) => { ok = false; break; } }
                                 }
                                 let img = if ok { tokio::task::spawn_blocking(move || image::load_from_memory(&bytes).ok().map(round)).await.ok().flatten() } else { None };
-                                let _ = tx.send(if img.is_some() { Ev::Img(key, img) } else { Ev::ImgFailed(key) });
+                                match img {
+                                    Some(img) => {
+                                        let _ = std::fs::create_dir_all(&dir);
+                                        if img.save(&file).is_ok() { let _ = std::fs::write(&idf, current.map(|i| i.to_string()).unwrap_or_default()); }
+                                        let _ = tx.send(Ev::Img(key, Some(img)));
+                                    }
+                                    None if have => {}
+                                    None => { let _ = tx.send(Ev::ImgFailed(key)); }
+                                }
                             }
+                            Err(_) if have => {}
                             Err(_) => { let _ = tx.send(Ev::ImgFailed(key)); }
                         }
                     }
