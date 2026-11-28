@@ -126,7 +126,8 @@ fn capture(screen: bool) -> MediaDescription {
         camera: None,
         screen: screen.then(|| VideoDescription {
             media_source: MediaSource::Desktop, width: 1280, height: 720, fps: 15,
-            input: scr.unwrap_or_default(), keep_open: true, format: None,
+            // empty input: let the portal ask (Hyprland's share picker: screen, window or region)
+            input: { let _ = scr; String::new() }, keep_open: true, format: None,
         }),
     }
 }
@@ -151,6 +152,9 @@ fn engine(sig: &UnboundedSender<Vec<u8>>, conn: &UnboundedSender<bool>) -> NTgCa
 }
 
 pub async fn run(client: Client, mut rx: UnboundedReceiver<CallIn>, tx: UnboundedSender<Ev>) {
+    // screen sharing asks Hyprland's portal (D-Bus, through GLib) which screen/window to share;
+    // without a running GLib loop that request never comes back and no picker shows up
+    log(format!("glib loop: {:?}", NTgCalls::enable_glib_loop(true)));
     let (sig_tx, mut sig_rx) = unbounded_channel::<Vec<u8>>();
     let (conn_tx, mut conn_rx) = unbounded_channel::<bool>();
     let mut live: Option<Live> = None;
@@ -356,7 +360,14 @@ async fn handle(client: &Client, live: &mut Option<Live>, m: CallIn, sig: &Unbou
             if let Some(l) = live.as_mut().filter(|l| l.ui.state == CallState::Active) {
                 let n = l.ntg.as_ref().ok_or("no engine")?;
                 // Hyprland asks which screen/window to share (portal) the first time
-                n.set_stream_sources(l.uid, StreamMode::Capture, &capture(on)).await.map_err(|x| format!("screen share: {x}"))?;
+                let r = n.set_stream_sources(l.uid, StreamMode::Capture, &capture(on)).await;
+                log(format!("screen share {}: {r:?}", if on { "start" } else { "stop" }));
+                // picker cancelled / capture failed: keep the mic going, just no screen
+                if let Err(x) = r {
+                    let _ = n.set_stream_sources(l.uid, StreamMode::Capture, &capture(false)).await;
+                    l.ui.screen = false;
+                    return Err(format!("screen share: {x}"));
+                }
                 if l.ui.muted { let _ = n.mute(l.uid).await; }
                 l.ui.screen = on;
             }
