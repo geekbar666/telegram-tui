@@ -1532,7 +1532,7 @@ impl App {
             KeyCode::Char('m') if !self.ringing() => self.call_action(2),
             // Esc: an incoming call is declined, a running one just tucks away
             KeyCode::Esc if self.ringing() => self.call_send(CallIn::Decline),
-            KeyCode::Esc | KeyCode::Char('q') => self.call_open = false,
+            KeyCode::Char('g') if !self.ringing() => self.call_open = false,
             _ => {}
         }
     }
@@ -1605,7 +1605,7 @@ impl App {
             x += label.width() as u16 + 3;
         }
         if c.state != CallState::Ringing && !matches!(c.state, CallState::Ended(_)) {
-            f.render_widget(Paragraph::new(Line::styled("esc: back to chat · m: mute", grey).centered()), Rect { y: inner.bottom().saturating_sub(1), height: 1, ..inner });
+            f.render_widget(Paragraph::new(Line::styled("ctrl+g: hide (the call keeps going) · m: mute", grey).centered()), Rect { y: inner.bottom().saturating_sub(1), height: 1, ..inner });
         }
         if let Some(k) = pic {
             let pk = (k.clone(), av.width, av.height);
@@ -1908,8 +1908,6 @@ impl App {
             match (m.kind, hit) {
                 (MouseEventKind::Moved, Some(i)) => self.call_sel = i,
                 (MouseEventKind::Down(MouseButton::Left), Some(i)) => { let a = self.panel_hits[i].1; self.panel_press(a); }
-                // clicking outside tucks a running call away (an incoming one has to be answered)
-                (MouseEventKind::Down(_), None) if !self.ringing() && !inside(self.call_popup) => self.call_open = false,
                 _ => {}
             }
             return;
@@ -2048,6 +2046,7 @@ impl App {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
             KeyCode::Char('c') if ctrl => { self.quit = true; return; }
+            KeyCode::Char('g') if ctrl && self.call.is_some() && !self.ringing() => { self.call_open = !self.call_open; return; }
             _ if self.panel_open() => { self.call_key(k); return; }
             _ if self.viewer.is_some() => { self.viewer_key(k); return; }
             _ if self.menu.is_some() => { self.menu_key(k); return; }
@@ -2179,12 +2178,16 @@ impl App {
                 put(area.right().saturating_sub(1), y, "┤");
             }
         }
-        if self.popup.is_some() { self.draw_popup(f, grey, bold); }
-        if self.profile.is_some() { self.draw_profile(f, grey, bold); }
-        if self.settings.is_some() { self.draw_settings(f, grey, bold); }
-        if self.menu.is_some() { self.draw_menu(f, grey); }
-        if self.viewer.is_some() { self.draw_viewer(f, grey, bold); }
-        if self.panel_open() { self.draw_call_panel(f, grey, bold); }
+        // the call panel is always on top: nothing else (pictures paint over text) is drawn under it
+        if self.panel_open() {
+            self.draw_call_panel(f, grey, bold);
+        } else {
+            if self.popup.is_some() { self.draw_popup(f, grey, bold); }
+            if self.profile.is_some() { self.draw_profile(f, grey, bold); }
+            if self.settings.is_some() { self.draw_settings(f, grey, bold); }
+            if self.menu.is_some() { self.draw_menu(f, grey); }
+            if self.viewer.is_some() { self.draw_viewer(f, grey, bold); }
+        }
     }
 
     // placeholder picture like Telegram's: colored gradient circle with white initials
@@ -3388,10 +3391,19 @@ mod call_tests {
         // the call window is up with its buttons; Esc tucks it into the top-right controls
         assert!(t.contains("End call") && t.contains("Share screen") && t.contains("Mute") || t.contains("Unmute"));
         app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.panel_open(), "esc doesn't hide it anymore");
+        app.on_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 1, row: 1, modifiers: KeyModifiers::NONE });
+        assert!(app.panel_open(), "neither does clicking outside");
+        app.on_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
         assert!(!app.panel_open());
         term.draw(|f| app.draw(f)).unwrap();
         let t = dump(&term);
         assert!(t.lines().nth(1).unwrap().contains("0:00") && t.contains("✕"));
+        // Ctrl+G brings it back, again hides it
+        app.on_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(app.panel_open());
+        app.on_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(!app.panel_open());
         let hang = app.call_hits.iter().find(|h| h.1 == 4).unwrap().0;
         app.on_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: hang.x + 1, row: hang.y, modifiers: KeyModifiers::NONE });
         assert!(matches!(crx.try_recv(), Ok(CallIn::Hangup)));
