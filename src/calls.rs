@@ -45,11 +45,23 @@ struct Live {
     g_a_hash: Vec<u8>,
     ntg: Option<NTgCalls>,
     connected: bool,
+    /// signaling that arrived before connect_p2p: handed over right after it
+    early: Vec<Vec<u8>>,
     asked: Instant,
     ui: CallUi,
 }
 
 type Res<T> = Result<T, String>;
+
+/// every call step goes to ~/.cache/telegram-tui/calls.log (to see where a call gets stuck)
+pub fn log(msg: impl AsRef<str>) {
+    use std::io::Write;
+    let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/telegram-tui");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("calls.log")) {
+        let _ = writeln!(f, "{} {}", chrono::Local::now().format("%H:%M:%S%.3f"), msg.as_ref());
+    }
+}
 
 fn e(x: impl std::fmt::Display) -> String { x.to_string() }
 
@@ -147,12 +159,13 @@ pub async fn run(client: Client, mut rx: UnboundedReceiver<CallIn>, tx: Unbounde
         let res: Res<()> = tokio::select! {
             Some(m) = rx.recv() => handle(&client, &mut live, m, &sig_tx, &conn_tx).await,
             Some(data) = sig_rx.recv() => {
+                log(format!("signaling out: {} bytes", data.len()));
                 if let Some(l) = &live {
                     let _ = client.invoke(&tl::functions::phone::SendSignalingData { peer: peer(l.id, l.hash), data }).await;
                 }
                 Ok(())
             }
-            Some(ok) = conn_rx.recv() => on_connection(&mut live, ok).await,
+            Some(ok) = conn_rx.recv() => { log(format!("connection: {}", if ok { "CONNECTED" } else { "failed/closed" })); on_connection(&mut live, ok).await }
             _ = tick.tick() => {
                 // nobody picked up within a minute
                 let stale = live.as_ref().is_some_and(|l| l.ui.state == CallState::Calling && l.asked.elapsed() > Duration::from_secs(60));
@@ -161,6 +174,7 @@ pub async fn run(client: Client, mut rx: UnboundedReceiver<CallIn>, tx: Unbounde
             }
         };
         if let Err(msg) = res {
+            log(format!("ERROR: {msg}"));
             let _ = tx.send(Ev::Error(format!("call: {msg}")));
             hang_up(&client, &mut live, "call failed", tl::enums::PhoneCallDiscardReason::Disconnect).await;
         }
@@ -206,13 +220,33 @@ async fn connect(l: &mut Live, c: &tl::types::PhoneCall) -> Res<()> {
     if l.connected { return Ok(()); }
     let n = l.ntg.as_ref().ok_or("no engine")?;
     let custom = c.custom_parameters.clone().map(|d| { let d: tl::types::DataJson = d.into(); d.data });
-    n.connect_p2p(l.uid, &servers(&c.connections), &versions(&c.protocol), c.p2p_allowed, custom.as_deref()).await.map_err(e)?;
+    let srv = servers(&c.connections);
+    log(format!("connect_p2p: {} servers, versions {:?}, p2p {}", srv.len(), versions(&c.protocol), c.p2p_allowed));
+    n.connect_p2p(l.uid, &srv, &versions(&c.protocol), c.p2p_allowed, custom.as_deref()).await.map_err(e)?;
     l.connected = true;
+    for d in std::mem::take(&mut l.early) {
+        log(format!("signaling in (held): {} bytes", d.len()));
+        n.send_signaling_data(l.uid, &d).await.map_err(e)?;
+    }
     l.ui.state = CallState::Connecting;
     Ok(())
 }
 
 async fn handle(client: &Client, live: &mut Option<Live>, m: CallIn, sig: &UnboundedSender<Vec<u8>>, conn: &UnboundedSender<bool>) -> Res<()> {
+    match &m {
+        CallIn::Start(p, n) => log(format!("start: calling {n} ({})", p.id.bare_id_unchecked())),
+        CallIn::Accept => log("accept pressed"),
+        CallIn::Decline => log("decline pressed"),
+        CallIn::Hangup => log("hang up pressed"),
+        CallIn::Mute(b) => log(format!("mute {b}")),
+        CallIn::Screen(b) => log(format!("screen share {b}")),
+        CallIn::Phone(pc) => log(format!("update: {}", match pc {
+            tl::enums::PhoneCall::Empty(_) => "Empty", tl::enums::PhoneCall::Waiting(_) => "Waiting",
+            tl::enums::PhoneCall::Requested(_) => "Requested", tl::enums::PhoneCall::Accepted(_) => "Accepted",
+            tl::enums::PhoneCall::Call(_) => "Call (confirmed)", tl::enums::PhoneCall::Discarded(_) => "Discarded",
+        })),
+        CallIn::Signal(..) => {}
+    }
     match m {
         CallIn::Start(pref, name) => {
             if live.is_some() { return Ok(()); }
@@ -231,7 +265,7 @@ async fn handle(client: &Client, live: &mut Option<Live>, m: CallIn, sig: &Unbou
                 _ => return Err("unexpected answer to requestCall".into()),
             };
             *live = Some(Live {
-                uid, id, hash, g_a_hash: vec![], ntg: Some(n), connected: false, asked: Instant::now(),
+                uid, id, hash, g_a_hash: vec![], ntg: Some(n), connected: false, early: vec![], asked: Instant::now(),
                 ui: CallUi { chat: chat_key(pref.id), name, state: CallState::Calling, incoming: false, since: None, muted: false, screen: false, emojis: String::new() },
             });
         }
@@ -244,7 +278,7 @@ async fn handle(client: &Client, live: &mut Option<Live>, m: CallIn, sig: &Unbou
                 }
                 let _ = client.invoke(&tl::functions::phone::ReceivedCall { peer: peer(r.id, r.access_hash) }).await;
                 *live = Some(Live {
-                    uid: r.admin_id, id: r.id, hash: r.access_hash, g_a_hash: r.g_a_hash, ntg: None, connected: false, asked: Instant::now(),
+                    uid: r.admin_id, id: r.id, hash: r.access_hash, g_a_hash: r.g_a_hash, ntg: None, connected: false, early: vec![], asked: Instant::now(),
                     ui: CallUi { chat: chat_key(PeerId::user_unchecked(r.admin_id)), name: String::new(), state: CallState::Ringing, incoming: true, since: None, muted: false, screen: false, emojis: String::new() },
                 });
             }
@@ -253,6 +287,7 @@ async fn handle(client: &Client, live: &mut Option<Live>, m: CallIn, sig: &Unbou
                 let Some(l) = live.as_mut().filter(|l| l.id == a.id && !l.ui.incoming) else { return Ok(()) };
                 let n = l.ntg.as_ref().ok_or("no engine")?;
                 let auth = n.exchange_keys(l.uid, &a.g_b, 0).await.map_err(e)?;
+                log(format!("keys exchanged (caller), fingerprint {}", auth.key_fingerprint));
                 let r = client.invoke(&tl::functions::phone::ConfirmCall {
                     peer: peer(l.id, l.hash), g_a: auth.g_a_or_b, key_fingerprint: auth.key_fingerprint, protocol: protocol(),
                 }).await.map_err(e)?;
@@ -265,6 +300,7 @@ async fn handle(client: &Client, live: &mut Option<Live>, m: CallIn, sig: &Unbou
                 if l.ui.incoming && !l.connected {
                     let n = l.ntg.as_ref().ok_or("no engine")?;
                     n.exchange_keys(l.uid, &c.g_a_or_b, c.key_fingerprint).await.map_err(e)?;
+                    log("keys exchanged (callee)");
                 }
                 connect(l, &c).await?;
             }
@@ -318,8 +354,13 @@ async fn handle(client: &Client, live: &mut Option<Live>, m: CallIn, sig: &Unbou
             }
         }
         CallIn::Signal(id, data) => {
-            if let Some(l) = live.as_ref().filter(|l| l.id == id) {
-                if let Some(n) = &l.ntg { n.send_signaling_data(l.uid, &data).await.map_err(e)?; }
+            if let Some(l) = live.as_mut().filter(|l| l.id == id) {
+                match (&l.ntg, l.connected) {
+                    (Some(n), true) => { log(format!("signaling in: {} bytes", data.len())); n.send_signaling_data(l.uid, &data).await.map_err(e)?; }
+                    _ => { log(format!("signaling in (early, held): {} bytes", data.len())); l.early.push(data); }
+                }
+            } else {
+                log(format!("signaling for unknown call {id}: {} bytes", data.len()));
             }
         }
     }

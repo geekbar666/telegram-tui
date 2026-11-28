@@ -709,7 +709,7 @@ pub async fn updates(mut stream: grammers_client::client::UpdateStream, tx: Unbo
                 use tl::enums::Update as U;
                 let typing = |a: &tl::enums::SendMessageAction| !matches!(a, tl::enums::SendMessageAction::SendMessageCancelAction);
                 let ev = match raw.raw {
-                    U::PhoneCall(x) => { let _ = calls.send(crate::calls::CallIn::Phone(x.phone_call)); None }
+                    U::PhoneCall(x) => { crate::calls::log("raw update: phoneCall"); let _ = calls.send(crate::calls::CallIn::Phone(x.phone_call)); None }
                     U::PhoneCallSignalingData(x) => { let _ = calls.send(crate::calls::CallIn::Signal(x.phone_call_id, x.data)); None }
                     U::UserTyping(x) => { let k = chat_key(PeerId::user_unchecked(x.user_id)); Some(Ev::Typing(k.clone(), k, typing(&x.action))) }
                     U::ChatUserTyping(x) => Some(Ev::Typing(chat_key(PeerId::chat_unchecked(x.chat_id)), chat_key(PeerId::from(x.from_id)), typing(&x.action))),
