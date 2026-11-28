@@ -126,8 +126,9 @@ fn capture(screen: bool) -> MediaDescription {
         camera: None,
         screen: screen.then(|| VideoDescription {
             media_source: MediaSource::Desktop, width: 1280, height: 720, fps: 15,
-            // empty input: let the portal ask (Hyprland's share picker: screen, window or region)
-            input: { let _ = scr; String::new() }, keep_open: true, format: None,
+            // the engine's own screen device (an empty one is rejected as "Invalid device metadata");
+            // with the GLib loop running, starting it goes through Hyprland's portal picker
+            input: scr.unwrap_or_default(), keep_open: true, format: None,
         }),
     }
 }
@@ -365,6 +366,7 @@ async fn handle(client: &Client, live: &mut Option<Live>, m: CallIn, sig: &Unbou
             if let Some(l) = live.as_mut().filter(|l| l.ui.state == CallState::Active) {
                 let n = l.ntg.as_ref().ok_or("no engine")?;
                 // Hyprland asks which screen/window to share (portal) the first time
+                if on { log(format!("screen devices: {:?}", NTgCalls::get_media_devices().map(|d| d.screen.iter().map(|x| x.metadata.clone()).collect::<Vec<_>>()))); }
                 let r = n.set_stream_sources(l.uid, StreamMode::Capture, &capture(on)).await;
                 log(format!("screen share {}: {r:?}", if on { "start" } else { "stop" }));
                 // picker cancelled / capture failed: keep the mic going, just no screen
