@@ -209,6 +209,11 @@ async fn on_connection(live: &mut Option<Live>, ok: bool) -> Res<()> {
     let n = l.ntg.as_ref().ok_or("no engine")?;
     n.set_stream_sources(l.uid, StreamMode::Capture, &capture(l.ui.screen)).await.map_err(e)?;
     n.set_stream_sources(l.uid, StreamMode::Playback, &playback()).await.map_err(e)?;
+    // muted before it connected (while ringing): setting the mic just un-muted it, so mute again
+    if l.ui.muted {
+        let r = n.mute(l.uid).await;
+        log(format!("re-applied mute after connecting: {r:?}"));
+    }
     l.ui.emojis = n.get_emojis_fingerprint(l.uid).await.unwrap_or_default();
     l.ui.state = CallState::Active;
     l.ui.since = Some(Instant::now());
@@ -340,7 +345,10 @@ async fn handle(client: &Client, live: &mut Option<Live>, m: CallIn, sig: &Unbou
         CallIn::Hangup => hang_up(client, live, "call ended", tl::enums::PhoneCallDiscardReason::Hangup).await,
         CallIn::Mute(on) => {
             if let Some(l) = live.as_mut() {
-                if let Some(n) = &l.ntg { let _ = if on { n.mute(l.uid).await } else { n.unmute(l.uid).await }; }
+                if let Some(n) = &l.ntg {
+                    let r = if on { n.mute(l.uid).await } else { n.unmute(l.uid).await };
+                    log(format!("engine {}: {r:?}", if on { "mute" } else { "unmute" }));
+                }
                 l.ui.muted = on;
             }
         }
