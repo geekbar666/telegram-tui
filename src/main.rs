@@ -235,6 +235,38 @@ impl VoicePlay {
     fn done(&self) -> bool { self.dur > 0.0 && self.started.elapsed().as_secs_f64() > self.dur + 0.5 }
 }
 
+/// a call sound: plays once, or loops until dropped (ringing)
+struct Sound { stop: Arc<std::sync::atomic::AtomicBool> }
+
+impl Sound {
+    fn file(name: &str) -> PathBuf {
+        PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(format!(".local/share/telegram-tui/sounds/{name}.mp3"))
+    }
+    fn play(name: &str, looped: bool) -> Option<Sound> {
+        let path = Self::file(name);
+        if !path.exists() { return None; }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let st = Arc::clone(&stop);
+        std::thread::spawn(move || loop {
+            let Some(mut v) = VoicePlay::start("sound", &path, 0.0) else { return };
+            // wait for this round to finish (aplay exits) or for a stop
+            loop {
+                if st.load(std::sync::atomic::Ordering::Relaxed) { return; } // dropping v kills ffmpeg + aplay
+                if v.kids.last_mut().and_then(|k| k.try_wait().ok()).flatten().is_some() { break; }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            drop(v);
+            if !looped || st.load(std::sync::atomic::Ordering::Relaxed) { return; }
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        Some(Sound { stop })
+    }
+}
+
+impl Drop for Sound {
+    fn drop(&mut self) { self.stop.store(true, std::sync::atomic::Ordering::Relaxed); }
+}
+
 fn clock(secs: f64) -> String { let s = secs.max(0.0) as u64; format!("{}:{:02}", s / 60, s % 60) }
 
 /// person/group info popup (click a picture or name)
@@ -509,6 +541,9 @@ struct App {
     call_popup: Rect,
     /// the call window is showing (Esc tucks it into the top-right controls)
     call_open: bool,
+    /// ringing loop (incoming / outgoing) and one-shot sounds (connected, ended, busy)
+    ring: Option<Sound>,
+    sfx: Option<Sound>,
     panel_hits: Vec<(Rect, u8)>,
     editing: Option<i32>,
     read_out: HashMap<String, i32>,
@@ -560,7 +595,7 @@ impl App {
             sel: 0, off: 0, focus_input: false, input: String::new(), scroll: 0,
             status: "connecting…".into(), cmd, quit: false,
             body: Rect::default(), side: Rect::default(), loading_older: HashSet::new(), no_more: HashSet::new(),
-            grew: false, last_total: 0, picker, imgs: HashMap::new(), protos: HashMap::new(), img_hits: vec![], loading_imgs: HashSet::new(), dls: HashMap::new(), vdls: HashMap::new(), reload_pending: false, attach: None, cursor: 0, popup: None, profile: None, menu: None, call: None, calls: None, call_sel: 1, call_hits: vec![], call_popup: Rect::default(), call_open: false, panel_hits: vec![], editing: None, read_out: HashMap::new(), typing: HashMap::new(), sent_typing: None, voice: None, voice_want: None, voices: HashMap::new(), voice_hits: vec![], picked: Arc::new(Mutex::new(None)), plus_rect: Rect::default(), plus_hover: false, rule_ys: (None, vec![]), err: None, viewer: None, msg_hits: vec![], reply_to: None, settings: None, prefs: Prefs::load(), me: None, privacy: None, sessions: None, logged_out: false, settings_row: Rect::default(), people: HashMap::new(), scaled: HashMap::new(), players: HashMap::new(), anims: HashMap::new(), vqueue: Default::default(), vflight: HashSet::new(), videos: HashMap::new(), img_tries: HashMap::new(), person_hits: vec![], invites: HashMap::new(), card_hits: vec![], popup_hits: vec![], select_chat: None,
+            grew: false, last_total: 0, picker, imgs: HashMap::new(), protos: HashMap::new(), img_hits: vec![], loading_imgs: HashSet::new(), dls: HashMap::new(), vdls: HashMap::new(), reload_pending: false, attach: None, cursor: 0, popup: None, profile: None, menu: None, call: None, calls: None, call_sel: 1, call_hits: vec![], call_popup: Rect::default(), call_open: false, ring: None, sfx: None, panel_hits: vec![], editing: None, read_out: HashMap::new(), typing: HashMap::new(), sent_typing: None, voice: None, voice_want: None, voices: HashMap::new(), voice_hits: vec![], picked: Arc::new(Mutex::new(None)), plus_rect: Rect::default(), plus_hover: false, rule_ys: (None, vec![]), err: None, viewer: None, msg_hits: vec![], reply_to: None, settings: None, prefs: Prefs::load(), me: None, privacy: None, sessions: None, logged_out: false, settings_row: Rect::default(), people: HashMap::new(), scaled: HashMap::new(), players: HashMap::new(), anims: HashMap::new(), vqueue: Default::default(), vflight: HashSet::new(), videos: HashMap::new(), img_tries: HashMap::new(), person_hits: vec![], invites: HashMap::new(), card_hits: vec![], popup_hits: vec![], select_chat: None,
         }
     }
 
@@ -866,12 +901,33 @@ impl App {
                         let _ = std::process::Command::new("notify-send").args(["-a", "Telegram", "-u", "critical", "Incoming call", &c.name])
                             .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
                     }
+                    if c.state == CallState::Ended("missed".into()) && was_ringing {
+                        let who = c.name.clone();
+                        let _ = std::process::Command::new("notify-send").args(["-a", "Telegram", "Missed call", &who])
+                            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+                        if self.current.as_deref() != Some(c.chat.as_str()) { self.unread.insert(c.chat.clone()); }
+                    }
+                    // sounds like Telegram: ring while ringing, a tone when connected, one when it ends
+                    let old = self.call.as_ref().map(|o| o.state.clone());
+                    if old.as_ref() != Some(&c.state) {
+                        match &c.state {
+                            CallState::Ringing => self.ring = Sound::play("call_incoming", true),
+                            CallState::Calling => self.ring = Sound::play("call_outgoing", true),
+                            CallState::Connecting => {}
+                            CallState::Active => { self.ring = None; self.sfx = Sound::play("call_connect", false); }
+                            CallState::Ended(why) => {
+                                self.ring = None;
+                                let busy = why == "busy" || why == "declined";
+                                self.sfx = Sound::play(if busy { "call_busy" } else { "call_end" }, false);
+                            }
+                        }
+                    }
                     self.call = Some(c);
                 } else if !self.call.as_ref().is_some_and(|c| matches!(c.state, CallState::Ended(_))) {
                     self.call = None;
                 }
             }
-            Ev::CallGone => { if self.call.as_ref().is_some_and(|c| matches!(c.state, CallState::Ended(_))) { self.call = None; self.call_open = false; } }
+            Ev::CallGone => { if self.call.as_ref().is_some_and(|c| matches!(c.state, CallState::Ended(_))) { self.call = None; self.call_open = false; self.ring = None; } }
             Ev::Typing(ch, who, on) => {
                 let t = self.typing.entry(ch).or_default();
                 if on { t.insert(who, std::time::Instant::now()); } else { t.remove(&who); }
@@ -1456,6 +1512,7 @@ impl App {
                 self.call = Some(CallUi { chat: cur, name: name.clone(), state: CallState::Calling, incoming: false, since: None, muted: false, screen: false, emojis: String::new() });
                 self.call_open = true;
                 self.call_sel = 0;
+                self.ring = Sound::play("call_outgoing", true);
                 self.call_send(CallIn::Start(pref, name));
             }
             2 => self.call_send(CallIn::Mute(!muted)),

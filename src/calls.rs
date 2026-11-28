@@ -132,9 +132,11 @@ fn capture(screen: bool) -> MediaDescription {
     }
 }
 
+/// where their voice goes: NTgCalls reuses the `microphone` field for the receive direction
+/// (Playback mode); putting the speaker in `speaker` meant we never played them
 fn playback() -> MediaDescription {
     let (_, spk, _) = devices();
-    MediaDescription { microphone: None, speaker: spk, camera: None, screen: None }
+    MediaDescription { microphone: spk, speaker: None, camera: None, screen: None }
 }
 
 /// a fresh engine whose outgoing signaling and connection changes come back to the call loop
@@ -211,8 +213,11 @@ async fn on_connection(live: &mut Option<Live>, ok: bool) -> Res<()> {
     }
     if l.ui.state == CallState::Active { return Ok(()); }
     let n = l.ntg.as_ref().ok_or("no engine")?;
-    n.set_stream_sources(l.uid, StreamMode::Capture, &capture(l.ui.screen)).await.map_err(e)?;
-    n.set_stream_sources(l.uid, StreamMode::Playback, &playback()).await.map_err(e)?;
+    let r1 = n.set_stream_sources(l.uid, StreamMode::Capture, &capture(l.ui.screen)).await;
+    let r2 = n.set_stream_sources(l.uid, StreamMode::Playback, &playback()).await;
+    log(format!("mic → call: {r1:?}, call → speaker: {r2:?}"));
+    r1.map_err(e)?;
+    r2.map_err(e)?;
     // muted before it connected (while ringing): setting the mic just un-muted it, so mute again
     if l.ui.muted {
         let r = n.mute(l.uid).await;

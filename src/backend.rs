@@ -276,7 +276,22 @@ pub fn convert(m: &Message) -> Msg {
         _ => {}
     }
     if text.is_empty() && images.is_empty() && voice.is_none() {
-        text = if m.action().is_some() { "[service message]".into() } else { "[…]".into() };
+        text = match m.action() {
+            Some(tl::enums::MessageAction::PhoneCall(a)) => {
+                let kind = if a.video { "video call" } else { "call" };
+                let dur = a.duration.filter(|d| *d > 0).map(|d| format!(" ({}:{:02})", d / 60, d % 60)).unwrap_or_default();
+                match (&a.reason, m.outgoing()) {
+                    (Some(tl::enums::PhoneCallDiscardReason::Missed), false) => format!("📞 Missed {kind}"),
+                    (Some(tl::enums::PhoneCallDiscardReason::Missed), true) => format!("📞 Cancelled {kind}"),
+                    (Some(tl::enums::PhoneCallDiscardReason::Busy), true) => format!("📞 Declined {kind}"),
+                    (Some(tl::enums::PhoneCallDiscardReason::Busy), false) => format!("📞 Declined {kind}"),
+                    (_, true) => format!("📞 Outgoing {kind}{dur}"),
+                    (_, false) => format!("📞 Incoming {kind}{dur}"),
+                }
+            }
+            Some(_) => "[service message]".into(),
+            None => "[…]".into(),
+        };
     }
     let edited = m.edit_date().is_some() && !m.edit_hide();
     let reactions = match &m.raw { tl::enums::Message::Message(x) => x.reactions.as_ref().map(reactions_of).unwrap_or_default(), _ => vec![] };
