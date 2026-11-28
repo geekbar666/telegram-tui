@@ -1,0 +1,22 @@
+[package]
+name = "telegram-tui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+chrono = "0.4.45"
+grammers-client = "0.12.0"
+grammers-mtsender = "0.12.0"
+grammers-session = "0.12.0"
+image = "0.25.10"
+ratatui = "0.30.2"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
+unicode-width = "0.2.3"
+ratatui-image = { version = "11.1.0", default-features = false, features = ["image-defaults", "crossterm"] }
+qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
+fontdue = "0.9.5"
+libloading = "0.9.1"
+flate2 = "1.1.11"
+
+[patch.crates-io]
+grammers-client = { path = "vendor/grammers-client" }
