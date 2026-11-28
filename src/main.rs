@@ -3482,7 +3482,7 @@ mod call_tests {
         let t = dump(&term);
         println!("{t}");
         // the call window is up with its buttons; Esc tucks it into the top-right controls
-        assert!(t.contains("End call") && t.contains("Share screen") && t.contains("Mute") || t.contains("Unmute"));
+        assert!(t.contains("End") && t.contains("Screen") && (t.contains("Mute") || t.contains("Unmute")));
         app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.panel_open(), "esc doesn't hide it anymore");
         app.on_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 1, row: 1, modifiers: KeyModifiers::NONE });
@@ -3491,7 +3491,8 @@ mod call_tests {
         assert!(!app.panel_open());
         term.draw(|f| app.draw(f)).unwrap();
         let t = dump(&term);
-        assert!(t.lines().nth(1).unwrap().contains("0:00") && t.contains("✕"));
+        // top right: timer + the hang-up control (a Telegram icon when the icon files are there, else ✕)
+        assert!(t.lines().nth(1).unwrap().contains("0:00") && app.call_hits.iter().any(|h| h.1 == 4));
         // Ctrl+G brings it back, again hides it
         app.on_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
         assert!(app.panel_open());
