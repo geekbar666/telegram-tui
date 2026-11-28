@@ -4,6 +4,8 @@
 // Config: ~/.config/telegram-tui/{api,session.sqlite}. Cache: ~/.cache/telegram-tui.
 mod backend;
 mod tgs;
+mod calls;
+use calls::{CallIn, CallState, CallUi};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -499,6 +501,12 @@ struct App {
     popup: Option<Popup>,
     profile: Option<Profile>,
     menu: Option<Menu>,
+    /// the current call (if any), the way to talk to the call task, and the clickable call icons
+    call: Option<CallUi>,
+    calls: Option<UnboundedSender<CallIn>>,
+    call_sel: usize,
+    call_hits: Vec<(Rect, u8)>,
+    call_popup: Rect,
     editing: Option<i32>,
     read_out: HashMap<String, i32>,
     typing: HashMap<String, HashMap<String, std::time::Instant>>,
@@ -549,7 +557,7 @@ impl App {
             sel: 0, off: 0, focus_input: false, input: String::new(), scroll: 0,
             status: "connecting…".into(), cmd, quit: false,
             body: Rect::default(), side: Rect::default(), loading_older: HashSet::new(), no_more: HashSet::new(),
-            grew: false, last_total: 0, picker, imgs: HashMap::new(), protos: HashMap::new(), img_hits: vec![], loading_imgs: HashSet::new(), dls: HashMap::new(), vdls: HashMap::new(), reload_pending: false, attach: None, cursor: 0, popup: None, profile: None, menu: None, editing: None, read_out: HashMap::new(), typing: HashMap::new(), sent_typing: None, voice: None, voice_want: None, voices: HashMap::new(), voice_hits: vec![], picked: Arc::new(Mutex::new(None)), plus_rect: Rect::default(), plus_hover: false, rule_ys: (None, vec![]), err: None, viewer: None, msg_hits: vec![], reply_to: None, settings: None, prefs: Prefs::load(), me: None, privacy: None, sessions: None, logged_out: false, settings_row: Rect::default(), people: HashMap::new(), scaled: HashMap::new(), players: HashMap::new(), anims: HashMap::new(), vqueue: Default::default(), vflight: HashSet::new(), videos: HashMap::new(), img_tries: HashMap::new(), person_hits: vec![], invites: HashMap::new(), card_hits: vec![], popup_hits: vec![], select_chat: None,
+            grew: false, last_total: 0, picker, imgs: HashMap::new(), protos: HashMap::new(), img_hits: vec![], loading_imgs: HashSet::new(), dls: HashMap::new(), vdls: HashMap::new(), reload_pending: false, attach: None, cursor: 0, popup: None, profile: None, menu: None, call: None, calls: None, call_sel: 1, call_hits: vec![], call_popup: Rect::default(), editing: None, read_out: HashMap::new(), typing: HashMap::new(), sent_typing: None, voice: None, voice_want: None, voices: HashMap::new(), voice_hits: vec![], picked: Arc::new(Mutex::new(None)), plus_rect: Rect::default(), plus_hover: false, rule_ys: (None, vec![]), err: None, viewer: None, msg_hits: vec![], reply_to: None, settings: None, prefs: Prefs::load(), me: None, privacy: None, sessions: None, logged_out: false, settings_row: Rect::default(), people: HashMap::new(), scaled: HashMap::new(), players: HashMap::new(), anims: HashMap::new(), vqueue: Default::default(), vflight: HashSet::new(), videos: HashMap::new(), img_tries: HashMap::new(), person_hits: vec![], invites: HashMap::new(), card_hits: vec![], popup_hits: vec![], select_chat: None,
         }
     }
 
@@ -839,6 +847,24 @@ impl App {
                 if let Some(p) = self.popup.as_mut() { p.msg = "joined, opening…".into(); }
                 self.select_chat = Some((id, name));
             }
+            Ev::Call(c) => {
+                let was_ringing = self.ringing();
+                if let Some(mut c) = c {
+                    if c.name.is_empty() {
+                        c.name = self.all_chats().find(|x| x.id == c.chat).map(|x| x.name.clone())
+                            .or_else(|| self.people.get(&format!("av:{}", c.chat)).map(|p| p.1.clone())).unwrap_or_else(|| "Someone".into());
+                    }
+                    if c.state == CallState::Ringing && !was_ringing {
+                        self.call_sel = 1;
+                        let _ = std::process::Command::new("notify-send").args(["-a", "Telegram", "-u", "critical", "Incoming call", &c.name])
+                            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+                    }
+                    self.call = Some(c);
+                } else if !self.call.as_ref().is_some_and(|c| matches!(c.state, CallState::Ended(_))) {
+                    self.call = None;
+                }
+            }
+            Ev::CallGone => { if self.call.as_ref().is_some_and(|c| matches!(c.state, CallState::Ended(_))) { self.call = None; } }
             Ev::Typing(ch, who, on) => {
                 let t = self.typing.entry(ch).or_default();
                 if on { t.insert(who, std::time::Instant::now()); } else { t.remove(&who); }
@@ -1376,6 +1402,70 @@ impl App {
         }
     }
 
+    fn ringing(&self) -> bool { self.call.as_ref().is_some_and(|c| c.state == CallState::Ringing) }
+
+    fn call_send(&mut self, m: CallIn) {
+        if let Some(c) = &self.calls { let _ = c.send(m); }
+    }
+
+    /// top-right icons: 1 call, 2 mute, 3 screen, 4 hang up
+    fn call_action(&mut self, a: u8) {
+        let (muted, screen) = self.call.as_ref().map_or((false, false), |c| (c.muted, c.screen));
+        match a {
+            1 => {
+                let Some(cur) = self.current.clone() else { return };
+                let Some(c) = self.dms.iter().find(|c| c.id == cur) else { return };
+                let (pref, name) = (c.pref, c.name.clone());
+                self.call = Some(CallUi { chat: cur, name: name.clone(), state: CallState::Calling, incoming: false, since: None, muted: false, screen: false, emojis: String::new() });
+                self.call_send(CallIn::Start(pref, name));
+            }
+            2 => self.call_send(CallIn::Mute(!muted)),
+            3 => self.call_send(CallIn::Screen(!screen)),
+            4 => self.call_send(CallIn::Hangup),
+            _ => {}
+        }
+    }
+
+    fn call_key(&mut self, k: KeyEvent) {
+        match k.code {
+            KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('h') | KeyCode::Char('l') => self.call_sel ^= 1,
+            KeyCode::Enter => { let m = if self.call_sel == 1 { CallIn::Accept } else { CallIn::Decline }; self.call_send(m); }
+            KeyCode::Esc => self.call_send(CallIn::Decline),
+            _ => {}
+        }
+    }
+
+    /// incoming call: a popup in the middle (Decline / Accept)
+    fn draw_call_popup(&mut self, f: &mut Frame, grey: Style, bold: Style) {
+        let Some(c) = self.call.clone() else { return };
+        let area = f.area();
+        let (w, h) = (44u16.min(area.width.saturating_sub(4)), 9u16);
+        let rect = Rect { x: area.x + (area.width - w) / 2, y: area.y + area.height.saturating_sub(h) / 2, width: w, height: h };
+        f.render_widget(ratatui::widgets::Clear, rect);
+        let block = Block::bordered().border_style(grey).title(Span::styled(" Incoming call ", bold));
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+        let iw = inner.width as usize;
+        let lines = vec![
+            Line::raw(""),
+            Line::styled(format!("{:^iw$}", trunc(&c.name, iw)), bold),
+            Line::styled(format!("{:^iw$}", "Telegram voice call"), grey),
+        ];
+        f.render_widget(Paragraph::new(lines), inner);
+        let sel = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
+        let (dec, acc) = ("  Decline  ", "  Accept  ");
+        let total = (dec.width() + 4 + acc.width()) as u16;
+        let bx = inner.x + inner.width.saturating_sub(total) / 2;
+        let by = inner.y + inner.height.saturating_sub(2);
+        let (sd, sa) = if self.call_sel == 1 { (grey, sel) } else { (sel, grey) };
+        f.render_widget(Paragraph::new(Line::from(vec![Span::styled(dec, sd), Span::raw("    "), Span::styled(acc, sa)])), Rect { x: bx, y: by, width: total, height: 1 });
+        self.call_hits = vec![
+            (Rect { x: bx, y: by, width: dec.width() as u16, height: 1 }, 10),
+            (Rect { x: bx + dec.width() as u16 + 4, y: by, width: acc.width() as u16, height: 1 }, 11),
+        ];
+        self.call_popup = rect;
+    }
+
     fn menu_key(&mut self, k: KeyEvent) {
         let Some(menu) = self.menu.as_mut() else { return };
         match k.code {
@@ -1661,6 +1751,19 @@ impl App {
 
     fn on_mouse(&mut self, m: MouseEvent) {
         let inside = |r: Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
+        if self.ringing() {
+            let hit = self.call_hits.iter().find(|h| inside(h.0)).map(|h| h.1);
+            match (m.kind, hit) {
+                (MouseEventKind::Moved, Some(i @ (10 | 11))) => self.call_sel = (i - 10) as usize,
+                (MouseEventKind::Down(MouseButton::Left), Some(10)) => self.call_send(CallIn::Decline),
+                (MouseEventKind::Down(MouseButton::Left), Some(11)) => self.call_send(CallIn::Accept),
+                _ => {}
+            }
+            return;
+        }
+        if let MouseEventKind::Down(MouseButton::Left) = m.kind {
+            if let Some(a) = self.call_hits.iter().find(|h| inside(h.0)).map(|h| h.1) { self.call_action(a); return; }
+        }
         if self.viewer.is_some() {
             // any click closes it, like Discord
             if let MouseEventKind::Down(_) = m.kind { self.viewer = None; }
@@ -1792,6 +1895,7 @@ impl App {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
             KeyCode::Char('c') if ctrl => { self.quit = true; return; }
+            _ if self.ringing() => { self.call_key(k); return; }
             _ if self.viewer.is_some() => { self.viewer_key(k); return; }
             _ if self.menu.is_some() => { self.menu_key(k); return; }
             _ if self.settings.is_some() => { self.settings_key(k); return; }
@@ -1927,6 +2031,7 @@ impl App {
         if self.settings.is_some() { self.draw_settings(f, grey, bold); }
         if self.menu.is_some() { self.draw_menu(f, grey); }
         if self.viewer.is_some() { self.draw_viewer(f, grey, bold); }
+        if self.ringing() { self.draw_call_popup(f, grey, bold); }
     }
 
     // placeholder picture like Telegram's: colored gradient circle with white initials
@@ -2168,6 +2273,39 @@ impl App {
             return;
         };
         f.render_widget(Paragraph::new(Line::styled(trunc(&self.title, w), bold)), title);
+        if !self.ringing() { self.call_hits.clear(); }
+        let mut icons: Vec<(String, Style, u8)> = vec![];
+        match self.call.clone() {
+            Some(c) if c.state != CallState::Ringing => {
+                let status = match &c.state {
+                    CallState::Calling => "calling…".to_string(),
+                    CallState::Connecting => "connecting…".to_string(),
+                    CallState::Active => c.since.map(|s| clock(s.elapsed().as_secs_f64())).unwrap_or_default(),
+                    CallState::Ended(why) => why.clone(),
+                    CallState::Ringing => String::new(),
+                };
+                let who = if c.chat == cur { String::new() } else { format!("{} · ", c.name) };
+                let emo = if c.state == CallState::Active && !c.emojis.is_empty() { format!("{}  ", c.emojis) } else { String::new() };
+                icons.push((format!("{emo}{who}{status}"), grey, 0));
+                if !matches!(c.state, CallState::Ended(_)) {
+                    icons.push((if c.muted { "🔇".into() } else { "🎤".into() }, Style::new(), 2));
+                    if c.state == CallState::Active { icons.push(("⧉".into(), if c.screen { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() }, 3)); }
+                    icons.push(("✕".into(), bold, 4));
+                }
+            }
+            None if self.dms.iter().any(|d| d.id == cur) => icons.push(("📞".into(), Style::new(), 1)),
+            _ => {}
+        }
+        if !icons.is_empty() {
+            let mut x = title.right();
+            for (text, st, act) in icons.into_iter().rev() {
+                let tw_ = text.width() as u16 + 2;
+                x = x.saturating_sub(tw_);
+                let r = Rect { x, y: title.y, width: tw_, height: 1 };
+                f.render_widget(Paragraph::new(Line::styled(format!(" {text} "), st)), r);
+                if act > 0 { self.call_hits.push((r, act)); }
+            }
+        }
 
         let mut lines: Vec<Line> = vec![];
         let mut slots: Vec<(usize, Img, u16, u16)> = vec![];
@@ -2308,7 +2446,7 @@ impl App {
                 self.card_hits.push((Rect { x: body.x + bx, y: body.y + (bl - start) as u16, width: bw, height: 1 }, code));
             }
         }
-        let popup_open = self.popup.is_some() || self.profile.is_some() || self.settings.is_some() || self.viewer.is_some();
+        let popup_open = self.popup.is_some() || self.profile.is_some() || self.settings.is_some() || self.viewer.is_some() || self.ringing();
         // ...only the pictures it actually covers (a picture would paint over it)
         let menu_r = self.menu.as_ref().map(|m| Self::menu_rect(m, f.area()));
         let covered = |r: Rect| menu_r.is_some_and(|mr| mr.intersects(r));
@@ -2805,7 +2943,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (ctx, crx) = unbounded_channel();
     let stream = rt.block_on(client.stream_updates(updates, UpdatesConfiguration { catch_up: false }))
         .map_err(|e| io::Error::other(e.to_string()))?;
-    rt.spawn(backend::updates(stream, etx.clone()));
+    let (call_tx, call_rx) = unbounded_channel();
+    rt.spawn(backend::updates(stream, etx.clone(), call_tx.clone()));
+    {
+        // the call engine isn't thread-safe enough for the main runtime: it gets its own thread + runtime
+        let (c, tx) = (client.clone(), etx.clone());
+        std::thread::spawn(move || {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() { rt.block_on(calls::run(c, call_rx, tx)); }
+        });
+    }
     rt.spawn(backend::run(client.clone(), crx, etx));
 
     let mut term = ratatui::init();
@@ -2822,6 +2968,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     picker.set_background_color(Some(image::Rgba([0, 0, 0, 255])));
     let _ = execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
     let mut app = App::new(ctx, picker);
+    app.calls = Some(call_tx);
     let res = (|| -> io::Result<()> {
         loop {
             while let Ok(ev) = erx.try_recv() { app.on_event(ev); }
@@ -3053,5 +3200,40 @@ mod voice_tests {
         assert!(v.done());
         assert_eq!(super::clock(72.4), "1:12");
         drop(v); // kills ffmpeg + aplay
+    }
+}
+
+#[cfg(test)]
+mod call_tests {
+    use super::*;
+    fn dump(t: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+        let b = t.backend().buffer();
+        (0..b.area.height).map(|y| (0..b.area.width).map(|x| b[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n")
+    }
+    #[test]
+    fn call_popup_and_controls() {
+        let (tx, _rx) = unbounded_channel();
+        let mut app = App::new(tx, Picker::halfblocks());
+        let (ctx, mut crx) = unbounded_channel();
+        app.calls = Some(ctx);
+        app.current = Some("7".into());
+        app.title = "Sam".into();
+        app.msgs.insert("7".into(), vec![]);
+        app.on_event(Ev::Call(Some(CallUi { chat: "7".into(), name: "Sam".into(), state: CallState::Ringing, incoming: true, since: None, muted: false, screen: false, emojis: String::new() })));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let t = dump(&term);
+        println!("{t}");
+        assert!(t.contains("Incoming call") && t.contains("Accept") && t.contains("Decline"));
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // Accept is preselected
+        assert!(matches!(crx.try_recv(), Ok(CallIn::Accept)));
+        app.on_event(Ev::Call(Some(CallUi { chat: "7".into(), name: "Sam".into(), state: CallState::Active, incoming: true, since: Some(std::time::Instant::now()), muted: true, screen: false, emojis: "🐱🍕🚀🎈".into() })));
+        term.draw(|f| app.draw(f)).unwrap();
+        let t = dump(&term);
+        println!("{t}");
+        assert!(t.lines().nth(1).unwrap().contains("0:00") && t.contains("✕"));
+        let hang = app.call_hits.iter().find(|h| h.1 == 4).unwrap().0;
+        app.on_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: hang.x + 1, row: hang.y, modifiers: KeyModifiers::NONE });
+        assert!(matches!(crx.try_recv(), Ok(CallIn::Hangup)));
     }
 }

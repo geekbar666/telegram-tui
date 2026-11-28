@@ -117,6 +117,8 @@ pub enum Ev {
     /// None = not a joinable chat (a user/bot link), Some(None) = invalid invite
     Invite(String, Option<Option<InvInfo>>),
     Joined(String, Option<String>),
+    Call(Option<crate::calls::CallUi>),
+    CallGone,
     Profile(String, ProfileInfo),
     /// (chat, who, typing?)
     Typing(String, String, bool),
@@ -694,7 +696,7 @@ pub async fn run(client: Client, mut rx: UnboundedReceiver<Cmd>, tx: UnboundedSe
     }
 }
 
-pub async fn updates(mut stream: grammers_client::client::UpdateStream, tx: UnboundedSender<Ev>) {
+pub async fn updates(mut stream: grammers_client::client::UpdateStream, tx: UnboundedSender<Ev>, calls: UnboundedSender<crate::calls::CallIn>) {
     loop {
         match stream.next().await {
             Ok(Update::NewMessage(m)) => { let _ = tx.send(Ev::New(chat_key(m.peer_id()), convert(&m), m.outgoing())); }
@@ -707,6 +709,8 @@ pub async fn updates(mut stream: grammers_client::client::UpdateStream, tx: Unbo
                 use tl::enums::Update as U;
                 let typing = |a: &tl::enums::SendMessageAction| !matches!(a, tl::enums::SendMessageAction::SendMessageCancelAction);
                 let ev = match raw.raw {
+                    U::PhoneCall(x) => { let _ = calls.send(crate::calls::CallIn::Phone(x.phone_call)); None }
+                    U::PhoneCallSignalingData(x) => { let _ = calls.send(crate::calls::CallIn::Signal(x.phone_call_id, x.data)); None }
                     U::UserTyping(x) => { let k = chat_key(PeerId::user_unchecked(x.user_id)); Some(Ev::Typing(k.clone(), k, typing(&x.action))) }
                     U::ChatUserTyping(x) => Some(Ev::Typing(chat_key(PeerId::chat_unchecked(x.chat_id)), chat_key(PeerId::from(x.from_id)), typing(&x.action))),
                     U::ChannelUserTyping(x) => Some(Ev::Typing(chat_key(PeerId::channel_unchecked(x.channel_id)), chat_key(PeerId::from(x.from_id)), typing(&x.action))),

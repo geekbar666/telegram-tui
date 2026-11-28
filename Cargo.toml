@@ -17,6 +17,9 @@ qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 fontdue = "0.9.5"
 libloading = "0.9.1"
 flate2 = "1.1.11"
+ntgcalls = "=4.0.0-beta01"
+ntgcalls-sys = "=4.0.0-beta01"
+rand = "0.10.4"
 
 [patch.crates-io]
 grammers-client = { path = "vendor/grammers-client" }
