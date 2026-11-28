@@ -267,6 +267,42 @@ impl Drop for Sound {
     fn drop(&mut self) { self.stop.store(true, std::sync::atomic::Ordering::Relaxed); }
 }
 
+/// Telegram Desktop's call icons (white symbol on black, ~/.local/share/telegram-tui/icons), drawn
+/// on black: inside a colored circle (call panel buttons) or bare (top-right controls)
+fn icon_image(name: &str, circle: Option<[u8; 3]>, tint: [u8; 3], px: u32) -> Option<DynamicImage> {
+    let path = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(format!(".local/share/telegram-tui/icons/{name}.png"));
+    let icon = image::open(path).ok()?.to_rgba8();
+    let mut out = image::RgbImage::from_pixel(px, px, image::Rgb([0, 0, 0]));
+    if let Some(c) = circle {
+        let rad = px as f64 / 2.0;
+        for (x, y, p) in out.enumerate_pixels_mut() {
+            let d = ((x as f64 + 0.5 - rad).powi(2) + (y as f64 + 0.5 - rad).powi(2)).sqrt();
+            let a = (rad - d).clamp(0.0, 1.0);
+            for k in 0..3 { p.0[k] = (c[k] as f64 * a) as u8; }
+        }
+    }
+    // the crossed-out mic is drawn small in Telegram's file: scale it up to match the others
+    let boost = if name == "call_record_muted" { 150 } else { 100 };
+    let isz = (if circle.is_some() { px * 52 / 100 } else { px * 86 / 100 } * boost / 100).min(px);
+    let ic = image::imageops::resize(&icon, isz, isz, image::imageops::FilterType::Triangle);
+    let off = (px - isz) / 2;
+    for (x, y, p) in ic.enumerate_pixels() {
+        // Telegram's icon files are a white symbol on solid black: brightness is the shape
+        let a = (p.0[0].max(p.0[1]).max(p.0[2]) as f64 / 255.0) * (p.0[3] as f64 / 255.0);
+        if a == 0.0 { continue; }
+        let o = out.get_pixel_mut(x + off, y + off);
+        for k in 0..3 { o.0[k] = (o.0[k] as f64 * (1.0 - a) + tint[k] as f64 * a) as u8; }
+    }
+    Some(DynamicImage::ImageRgb8(out))
+}
+
+const GREY_BTN: [u8; 3] = [72, 74, 78];
+const WHITE: [u8; 3] = [255, 255, 255];
+const DARK: [u8; 3] = [28, 28, 30];
+const RED: [u8; 3] = [240, 78, 78];
+const GREEN: [u8; 3] = [76, 196, 94];
+const DIM: [u8; 3] = [150, 150, 150];
+
 fn clock(secs: f64) -> String { let s = secs.max(0.0) as u64; format!("{}:{:02}", s / 60, s % 60) }
 
 /// person/group info popup (click a picture or name)
@@ -1479,14 +1515,31 @@ impl App {
         let Some(c) = &self.call else { return vec![] };
         match c.state {
             CallState::Ringing => vec![("Decline".into(), 10), ("Accept".into(), 11)],
-            CallState::Calling | CallState::Connecting => vec![(if c.muted { "Unmute".into() } else { "Mute".into() }, 2), ("End call".into(), 4)],
+            CallState::Calling | CallState::Connecting => vec![(if c.muted { "Unmute".into() } else { "Mute".into() }, 2), ("End".into(), 4)],
             CallState::Active => vec![
                 (if c.muted { "Unmute".into() } else { "Mute".into() }, 2),
-                (if c.screen { "Stop sharing".into() } else { "Share screen".into() }, 3),
-                ("End call".into(), 4),
+                (if c.screen { "Stop".into() } else { "Screen".into() }, 3),
+                ("End".into(), 4),
             ],
             CallState::Ended(_) => vec![],
         }
+    }
+
+    /// a Telegram icon as a cached picture; returns its key in `imgs`
+    fn icon(&mut self, name: &str, circle: Option<[u8; 3]>, tint: [u8; 3], px: u32) -> Option<String> {
+        let key = format!("icon:{name}:{circle:?}:{tint:?}:{px}");
+        if !self.imgs.contains_key(&key) { let img = icon_image(name, circle, tint, px); self.imgs.insert(key.clone(), img); }
+        matches!(self.imgs.get(&key), Some(Some(_))).then_some(key)
+    }
+
+    /// draw a cached picture (from `imgs`) into a cell box
+    fn draw_pic(&mut self, f: &mut Frame, key: &str, rect: Rect) {
+        let pk = (key.to_string(), rect.width, rect.height);
+        if !self.protos.contains_key(&pk) {
+            let proto = self.imgs.get(key).and_then(|o| o.clone()).and_then(|img| self.picker.new_protocol(img, Size::new(rect.width, rect.height), Resize::Fit(None)).ok());
+            self.protos.insert(pk.clone(), proto);
+        }
+        if let Some(Some(p)) = self.protos.get(&pk) { f.render_widget(Image::new(p), rect); }
     }
 
     fn panel_press(&mut self, act: u8) {
@@ -1539,7 +1592,7 @@ impl App {
 
     /// where the call panel sits (centered)
     fn panel_rect(&self, area: Rect) -> Rect {
-        let (w, h) = (50u16.min(area.width.saturating_sub(4)), 16u16.min(area.height.saturating_sub(2)));
+        let (w, h) = (50u16.min(area.width.saturating_sub(4)), 19u16.min(area.height.saturating_sub(2)));
         Rect { x: area.x + (area.width - w) / 2, y: area.y + area.height.saturating_sub(h) / 2, width: w, height: h }
     }
 
@@ -1595,19 +1648,36 @@ impl App {
         // buttons, centered; the selected one inverted (keys and mouse move the same highlight)
         let btns = self.panel_buttons();
         self.call_sel = self.call_sel.min(btns.len().saturating_sub(1));
-        let labels: Vec<String> = btns.iter().map(|(l, _)| format!("  {l}  ")).collect();
-        let total = labels.iter().map(|l| l.width()).sum::<usize>() + 3 * btns.len().saturating_sub(1);
-        let by = inner.bottom().saturating_sub(if c.state == CallState::Ringing { 2 } else { 3 });
-        let mut x = inner.x + (inner.width.saturating_sub(total as u16)) / 2;
+        let (br, bc) = (3u16, ((3.0 * fh / fw).round() as u16).clamp(3, 9));
+        let slot = (bc + 4).max(10);
+        let label_y = inner.bottom().saturating_sub(2);
+        let icon_y = label_y.saturating_sub(br);
+        let mut x = inner.x + inner.width.saturating_sub(slot * btns.len() as u16) / 2;
         self.panel_hits.clear();
         let sel = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
-        for (i, ((_, act), label)) in btns.iter().zip(labels.iter()).enumerate() {
-            let r = Rect { x, y: by, width: label.width() as u16, height: 1 };
-            let st = if i == self.call_sel { sel } else if *act == 4 || *act == 10 { bold } else { grey };
-            f.render_widget(Paragraph::new(Line::styled(label.clone(), st)), r);
-            self.panel_hits.push((r, *act));
-            x += label.width() as u16 + 3;
+        let mut pics: Vec<(String, Rect)> = vec![];
+        for (i, (label, act)) in btns.iter().enumerate() {
+            // Telegram's look: grey circles, white when switched on, red to hang up, green to answer
+            let (name, circle, tint) = match act {
+                2 if c.muted => ("call_record_muted", WHITE, DARK),
+                2 => ("group_calls_unmuted", GREY_BTN, WHITE),
+                3 if c.screen => ("video_mini_screencast", WHITE, DARK),
+                3 => ("video_mini_screencast", GREY_BTN, WHITE),
+                11 => ("call_answer", GREEN, WHITE),
+                _ => ("call_discard", RED, WHITE),
+            };
+            let ir = Rect { x: x + (slot - bc) / 2, y: icon_y, width: bc, height: br };
+            match self.icon(name, Some(circle), tint, 120) {
+                Some(k) => pics.push((k, ir)),
+                None => f.render_widget(Paragraph::new(Line::styled(format!("[{label}]"), bold).centered()), Rect { y: icon_y + 1, height: 1, x, width: slot }),
+            }
+            let st = if i == self.call_sel { sel } else { grey };
+            let lw = label.width() as u16 + 2;
+            f.render_widget(Paragraph::new(Line::styled(format!(" {label} "), st)), Rect { x: x + slot.saturating_sub(lw) / 2, y: label_y, width: lw.min(slot), height: 1 });
+            self.panel_hits.push((Rect { x, y: icon_y, width: slot, height: br + 1 }, *act));
+            x += slot;
         }
+        for (k, r) in pics { self.draw_pic(f, &k, r); }
         if c.state != CallState::Ringing && !matches!(c.state, CallState::Ended(_)) {
             f.render_widget(Paragraph::new(Line::styled("ctrl+g: hide (the call keeps going) · m: mute", grey).centered()), Rect { y: inner.bottom().saturating_sub(1), height: 1, ..inner });
         }
@@ -2435,6 +2505,9 @@ impl App {
         f.render_widget(Paragraph::new(Line::styled(trunc(&self.title, w), bold)), title);
         self.call_hits.clear();
         let mut icons: Vec<(String, Style, u8)> = vec![];
+        let mut small: Vec<(u8, Option<String>)> = vec![];
+        // pictures in the title row stay hidden under centered popups that reach it
+        let popup_open_top = self.popup.is_some() || self.profile.is_some() || self.settings.is_some() || self.viewer.is_some();
         match self.call.clone() {
             Some(c) if c.state != CallState::Ringing => {
                 let status = match &c.state {
@@ -2453,19 +2526,34 @@ impl App {
                     if c.state == CallState::Active { icons.push(("⧉".into(), if c.screen { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() }, 3)); }
                     icons.push(("✕".into(), bold, 4));
                 }
+                small = vec![
+                    (2, if c.muted { self.icon("call_record_muted", None, WHITE, 40) } else { self.icon("group_calls_unmuted", None, WHITE, 40) }),
+                    (3, self.icon("video_mini_screencast", None, if c.screen { WHITE } else { DIM }, 40)),
+                    (4, self.icon("call_discard", None, RED, 40)),
+                ];
             }
-            None if self.dms.iter().any(|d| d.id == cur) => icons.push(("📞".into(), Style::new(), 1)),
+            None if self.dms.iter().any(|d| d.id == cur) => {
+                icons.push(("📞".into(), Style::new(), 1));
+                small = vec![(1, self.icon("call_answer", None, WHITE, 40))];
+            }
             _ => {}
         }
         if !icons.is_empty() {
             let mut x = title.right();
+            let mut pics: Vec<(String, Rect)> = vec![];
             for (text, st, act) in icons.into_iter().rev() {
-                let tw_ = text.width() as u16 + 2;
+                // a Telegram icon (2 cells) where we have one, else the text/emoji
+                let pic = small.iter().find(|(a, _)| *a == act && act > 0).and_then(|(_, k)| k.clone());
+                let tw_ = if pic.is_some() { 4 } else { text.width() as u16 + 2 };
                 x = x.saturating_sub(tw_);
                 let r = Rect { x, y: title.y, width: tw_, height: 1 };
-                f.render_widget(Paragraph::new(Line::styled(format!(" {text} "), st)), r);
+                match pic {
+                    Some(k) => pics.push((k, Rect { x: x + 1, y: title.y, width: 2, height: 1 })),
+                    None => f.render_widget(Paragraph::new(Line::styled(format!(" {text} "), st)), r),
+                }
                 if act > 0 { self.call_hits.push((r, act)); }
             }
+            if !popup_open_top { for (k, r) in pics { self.draw_pic(f, &k, r); } }
         }
 
         let mut lines: Vec<Line> = vec![];
@@ -3412,5 +3500,27 @@ mod call_tests {
         let hang = app.call_hits.iter().find(|h| h.1 == 4).unwrap().0;
         app.on_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: hang.x + 1, row: hang.y, modifiers: KeyModifiers::NONE });
         assert!(matches!(crx.try_recv(), Ok(CallIn::Hangup)));
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+    #[test]
+    fn telegram_icons_render() {
+        let specs: [(&str, Option<[u8; 3]>, [u8; 3]); 6] = [
+            ("group_calls_unmuted", Some(GREY_BTN), WHITE), ("call_record_muted", Some(WHITE), DARK),
+            ("video_mini_screencast", Some(GREY_BTN), WHITE), ("call_discard", Some(RED), WHITE),
+            ("call_answer", Some(GREEN), WHITE), ("group_calls_unmuted", None, WHITE),
+        ];
+        let imgs: Vec<_> = specs.iter().filter_map(|(n, c, t)| icon_image(n, *c, *t, 120)).collect();
+        if imgs.is_empty() { eprintln!("icons not downloaded, skipping"); return; }
+        assert_eq!(imgs.len(), specs.len());
+        // a strip to look at
+        let mut strip = image::RgbImage::new(130 * imgs.len() as u32, 130);
+        for (i, im) in imgs.iter().enumerate() { image::imageops::overlay(&mut strip, &im.to_rgb8(), 130 * i as i64 + 5, 5); }
+        let out = std::env::temp_dir().join("telegram-tui-icons.png");
+        strip.save(&out).unwrap();
+        println!("strip: {}", out.display());
     }
 }
