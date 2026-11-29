@@ -281,16 +281,23 @@ fn icon_image(name: &str, circle: Option<[u8; 3]>, tint: [u8; 3], px: u32) -> Op
             for k in 0..3 { p.0[k] = (c[k] as f64 * a) as u8; }
         }
     }
-    // the crossed-out mic is drawn small in Telegram's file: scale it up to match the others
-    let boost = if name == "call_record_muted" { 150 } else { 100 };
-    let isz = (if circle.is_some() { px * 52 / 100 } else { px * 86 / 100 } * boost / 100).min(px);
-    let ic = image::imageops::resize(&icon, isz, isz, image::imageops::FilterType::Triangle);
-    let off = (px - isz) / 2;
+    // Telegram's files have lots of empty space around the symbol: cut it away first, so the
+    // symbol itself fills the box (otherwise a 1-row icon is just a few pixels)
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+    for (x, y, p) in icon.enumerate_pixels() {
+        if p.0[0].max(p.0[1]).max(p.0[2]) > 24 && p.0[3] > 24 { x0 = x0.min(x); y0 = y0.min(y); x1 = x1.max(x); y1 = y1.max(y); }
+    }
+    let icon = if x1 >= x0 && y1 >= y0 { image::imageops::crop_imm(&icon, x0, y0, x1 - x0 + 1, y1 - y0 + 1).to_image() } else { icon };
+    let room = if circle.is_some() { px * 46 / 100 } else { px * 92 / 100 };
+    let sc = room as f64 / icon.width().max(icon.height()) as f64;
+    let (iw, ih) = (((icon.width() as f64 * sc).round() as u32).max(1), ((icon.height() as f64 * sc).round() as u32).max(1));
+    let ic = image::imageops::resize(&icon, iw, ih, image::imageops::FilterType::Lanczos3);
+    let (offx, offy) = ((px - iw) / 2, (px - ih) / 2);
     for (x, y, p) in ic.enumerate_pixels() {
         // Telegram's icon files are a white symbol on solid black: brightness is the shape
         let a = (p.0[0].max(p.0[1]).max(p.0[2]) as f64 / 255.0) * (p.0[3] as f64 / 255.0);
         if a == 0.0 { continue; }
-        let o = out.get_pixel_mut(x + off, y + off);
+        let o = out.get_pixel_mut(x + offx, y + offy);
         for k in 0..3 { o.0[k] = (o.0[k] as f64 * (1.0 - a) + tint[k] as f64 * a) as u8; }
     }
     Some(DynamicImage::ImageRgb8(out))
@@ -2512,8 +2519,7 @@ impl App {
         let mut head = vec![Span::styled(name.clone(), bold)];
         if !status.is_empty() { head.push(Span::styled(format!("  {status}"), grey)); }
         f.render_widget(Paragraph::new(Line::from(head)), title);
-        let head_w = (name.width() + if status.is_empty() { 0 } else { status.width() + 2 }) as u16;
-        let call_spot = Rect { x: title.x + head_w + 3, y: title.y, width: 4, height: 1 };
+
         self.call_hits.clear();
         let mut icons: Vec<(String, Style, u8)> = vec![];
         let mut small: Vec<(u8, Option<String>)> = vec![];
@@ -2543,13 +2549,9 @@ impl App {
                     (4, self.icon("call_discard", None, RED, 40)),
                 ];
             }
-            None if self.dms.iter().any(|d| d.id == cur) && call_spot.right() <= title.right() => {
-                // not on the far right against the frame: right after the name / status
-                match self.icon("call_answer", None, WHITE, 40) {
-                    Some(k) => { if !popup_open_top { self.draw_pic(f, &k, Rect { x: call_spot.x + 1, width: 2, ..call_spot }); } }
-                    None => f.render_widget(Paragraph::new(Line::styled(" 📞 ", Style::new())), call_spot),
-                }
-                self.call_hits.push((call_spot, 1));
+            None if self.dms.iter().any(|d| d.id == cur) => {
+                icons.push(("📞".into(), Style::new(), 1));
+                small = vec![(1, self.icon("call_answer", None, WHITE, 40))];
             }
             _ => {}
         }
