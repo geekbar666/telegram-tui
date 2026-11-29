@@ -3222,7 +3222,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let res = (|| -> io::Result<()> {
         loop {
             while let Ok(ev) = erx.try_recv() { app.on_event(ev); }
-            term.draw(|f| app.draw(f))?;
+            // synchronized update: foot only shows the finished frame (no flicker, and no cursor
+            // caught mid-frame on an animating sticker)
+            let _ = execute!(io::stdout(), ratatui::crossterm::terminal::BeginSynchronizedUpdate);
+            let drawn = term.draw(|f| app.draw(f));
+            let _ = execute!(io::stdout(), ratatui::crossterm::terminal::EndSynchronizedUpdate);
+            drawn?;
             if app.quit { return Ok(()); }
 
             if event::poll(Duration::from_millis(33))? {
