@@ -583,6 +583,7 @@ struct App {
     panel_hits: Vec<(Rect, u8)>,
     editing: Option<i32>,
     read_out: HashMap<String, i32>,
+    presence: HashMap<String, String>,
     typing: HashMap<String, HashMap<String, std::time::Instant>>,
     sent_typing: Option<std::time::Instant>,
     voice: Option<VoicePlay>,
@@ -631,7 +632,7 @@ impl App {
             sel: 0, off: 0, focus_input: false, input: String::new(), scroll: 0,
             status: "connecting…".into(), cmd, quit: false,
             body: Rect::default(), side: Rect::default(), loading_older: HashSet::new(), no_more: HashSet::new(),
-            grew: false, last_total: 0, picker, imgs: HashMap::new(), protos: HashMap::new(), img_hits: vec![], loading_imgs: HashSet::new(), dls: HashMap::new(), vdls: HashMap::new(), reload_pending: false, attach: None, cursor: 0, popup: None, profile: None, menu: None, call: None, calls: None, call_sel: 1, call_hits: vec![], call_popup: Rect::default(), call_open: false, ring: None, sfx: None, panel_hits: vec![], editing: None, read_out: HashMap::new(), typing: HashMap::new(), sent_typing: None, voice: None, voice_want: None, voices: HashMap::new(), voice_hits: vec![], picked: Arc::new(Mutex::new(None)), plus_rect: Rect::default(), plus_hover: false, rule_ys: (None, vec![]), err: None, viewer: None, msg_hits: vec![], reply_to: None, settings: None, prefs: Prefs::load(), me: None, privacy: None, sessions: None, logged_out: false, settings_row: Rect::default(), people: HashMap::new(), scaled: HashMap::new(), players: HashMap::new(), anims: HashMap::new(), vqueue: Default::default(), vflight: HashSet::new(), videos: HashMap::new(), img_tries: HashMap::new(), person_hits: vec![], invites: HashMap::new(), card_hits: vec![], popup_hits: vec![], select_chat: None,
+            grew: false, last_total: 0, picker, imgs: HashMap::new(), protos: HashMap::new(), img_hits: vec![], loading_imgs: HashSet::new(), dls: HashMap::new(), vdls: HashMap::new(), reload_pending: false, attach: None, cursor: 0, popup: None, profile: None, menu: None, call: None, calls: None, call_sel: 1, call_hits: vec![], call_popup: Rect::default(), call_open: false, ring: None, sfx: None, panel_hits: vec![], editing: None, read_out: HashMap::new(), presence: HashMap::new(), typing: HashMap::new(), sent_typing: None, voice: None, voice_want: None, voices: HashMap::new(), voice_hits: vec![], picked: Arc::new(Mutex::new(None)), plus_rect: Rect::default(), plus_hover: false, rule_ys: (None, vec![]), err: None, viewer: None, msg_hits: vec![], reply_to: None, settings: None, prefs: Prefs::load(), me: None, privacy: None, sessions: None, logged_out: false, settings_row: Rect::default(), people: HashMap::new(), scaled: HashMap::new(), players: HashMap::new(), anims: HashMap::new(), vqueue: Default::default(), vflight: HashSet::new(), videos: HashMap::new(), img_tries: HashMap::new(), person_hits: vec![], invites: HashMap::new(), card_hits: vec![], popup_hits: vec![], select_chat: None,
         }
     }
 
@@ -794,6 +795,7 @@ impl App {
         if let Some(pref) = self.pref_of(&id) {
             let _ = self.cmd.send(Cmd::Fetch(id.clone(), pref));
             let _ = self.cmd.send(Cmd::MarkRead(pref));
+            if self.dms.iter().any(|c| c.id == id) { let _ = self.cmd.send(Cmd::Presence(id.clone(), pref)); }
         }
         self.current = Some(id);
         self.focus_input = true;
@@ -968,6 +970,7 @@ impl App {
                 let t = self.typing.entry(ch).or_default();
                 if on { t.insert(who, std::time::Instant::now()); } else { t.remove(&who); }
             }
+            Ev::Presence(ch, st) => { self.presence.insert(ch, st); }
             Ev::ReadOut(ch, max) => { let e = self.read_out.entry(ch).or_insert(0); *e = (*e).max(max); }
             Ev::Reactions(ch, id, list) => {
                 if let Some(msg) = self.msgs.get_mut(&ch).and_then(|l| l.iter_mut().find(|x| x.id == id)) { msg.reactions = list; }
@@ -2502,7 +2505,15 @@ impl App {
             f.render_widget(rule_with(fw_, None, grey), rule2_full);
             return;
         };
-        f.render_widget(Paragraph::new(Line::styled(trunc(&self.title, w), bold)), title);
+        // name · online / last seen (DMs), then the call button right after
+        let status = if self.typing.get(&cur).is_some_and(|t| t.values().any(|at| at.elapsed() < Duration::from_secs(6))) { "typing…".to_string() }
+            else { self.presence.get(&cur).cloned().unwrap_or_default() };
+        let name = trunc(&self.title, w.saturating_sub(status.width() + 8));
+        let mut head = vec![Span::styled(name.clone(), bold)];
+        if !status.is_empty() { head.push(Span::styled(format!("  {status}"), grey)); }
+        f.render_widget(Paragraph::new(Line::from(head)), title);
+        let head_w = (name.width() + if status.is_empty() { 0 } else { status.width() + 2 }) as u16;
+        let call_spot = Rect { x: title.x + head_w + 3, y: title.y, width: 4, height: 1 };
         self.call_hits.clear();
         let mut icons: Vec<(String, Style, u8)> = vec![];
         let mut small: Vec<(u8, Option<String>)> = vec![];
@@ -2532,9 +2543,13 @@ impl App {
                     (4, self.icon("call_discard", None, RED, 40)),
                 ];
             }
-            None if self.dms.iter().any(|d| d.id == cur) => {
-                icons.push(("📞".into(), Style::new(), 1));
-                small = vec![(1, self.icon("call_answer", None, WHITE, 40))];
+            None if self.dms.iter().any(|d| d.id == cur) && call_spot.right() <= title.right() => {
+                // not on the far right against the frame: right after the name / status
+                match self.icon("call_answer", None, WHITE, 40) {
+                    Some(k) => { if !popup_open_top { self.draw_pic(f, &k, Rect { x: call_spot.x + 1, width: 2, ..call_spot }); } }
+                    None => f.render_widget(Paragraph::new(Line::styled(" 📞 ", Style::new())), call_spot),
+                }
+                self.call_hits.push((call_spot, 1));
             }
             _ => {}
         }
@@ -3528,5 +3543,30 @@ mod icon_tests {
         let out = std::env::temp_dir().join("telegram-tui-icons.png");
         strip.save(&out).unwrap();
         println!("strip: {}", out.display());
+    }
+}
+
+#[cfg(test)]
+mod presence_tests {
+    use super::*;
+    #[test]
+    fn title_shows_last_seen() {
+        let (tx, _rx) = unbounded_channel();
+        let mut app = App::new(tx, Picker::halfblocks());
+        app.current = Some("7".into());
+        app.title = "Sam".into();
+        app.msgs.insert("7".into(), vec![]);
+        app.on_event(Ev::Presence("7".into(), "last seen at 14:52".into()));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 8)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let b = term.backend().buffer().clone();
+        let row: String = (0..b.area.width).map(|x| b[(x, 1)].symbol().to_string()).collect();
+        println!("{row}");
+        assert!(row.contains("Sam  last seen at 14:52"));
+        app.on_event(Ev::Presence("7".into(), "online".into()));
+        term.draw(|f| app.draw(f)).unwrap();
+        let b = term.backend().buffer().clone();
+        let row: String = (0..b.area.width).map(|x| b[(x, 1)].symbol().to_string()).collect();
+        assert!(row.contains("Sam  online"));
     }
 }

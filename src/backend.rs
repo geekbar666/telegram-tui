@@ -124,6 +124,8 @@ pub enum Ev {
     Typing(String, String, bool),
     /// our messages up to this id were read
     ReadOut(String, i32),
+    /// (chat, "online" / "last seen …")
+    Presence(String, String),
     Reactions(String, String, Vec<(String, i32, bool)>),
     Me(MeInfo),
     /// [last seen, profile photo]: 0 everybody, 1 my contacts, 2 nobody
@@ -141,6 +143,8 @@ pub enum Cmd {
     Edit(String, PeerRef, i32, String),
     React(PeerRef, i32, Option<String>),
     Typing(PeerRef),
+    /// someone's online / last seen
+    Presence(String, PeerRef),
     Img(String, Dl),
     Avatar(String, Peer),
     BigAvatar(String, Peer),
@@ -560,6 +564,14 @@ pub async fn run(client: Client, mut rx: UnboundedReceiver<Cmd>, tx: UnboundedSe
                         let r = match emoji { Some(e) => grammers_client::message::InputReactions::emoticon(e), None => grammers_client::message::InputReactions::remove() };
                         client.send_reactions(pref, id, r).await?;
                     }
+                    Cmd::Presence(key, pref) => {
+                        for u in client.invoke(&tl::functions::users::GetUsers { id: vec![pref.into()] }).await? {
+                            if let tl::enums::User::User(x) = u {
+                                let st = if x.bot { "bot".to_string() } else if x.is_self { String::new() } else { last_seen(x.status.as_ref()) };
+                                let _ = tx.send(Ev::Presence(key.clone(), st));
+                            }
+                        }
+                    }
                     Cmd::Typing(pref) => {
                         client.invoke(&tl::functions::messages::SetTyping { peer: pref.into(), top_msg_id: None, action: tl::enums::SendMessageAction::SendMessageTypingAction }).await?;
                     }
@@ -762,6 +774,7 @@ pub async fn updates(mut stream: grammers_client::client::UpdateStream, tx: Unbo
                 let ev = match raw.raw {
                     U::PhoneCall(x) => { crate::calls::log("raw update: phoneCall"); let _ = calls.send(crate::calls::CallIn::Phone(x.phone_call)); None }
                     U::PhoneCallSignalingData(x) => { let _ = calls.send(crate::calls::CallIn::Signal(x.phone_call_id, x.data)); None }
+                    U::UserStatus(x) => Some(Ev::Presence(chat_key(PeerId::user_unchecked(x.user_id)), last_seen(Some(&x.status)))),
                     U::UserTyping(x) => { let k = chat_key(PeerId::user_unchecked(x.user_id)); Some(Ev::Typing(k.clone(), k, typing(&x.action))) }
                     U::ChatUserTyping(x) => Some(Ev::Typing(chat_key(PeerId::chat_unchecked(x.chat_id)), chat_key(PeerId::from(x.from_id)), typing(&x.action))),
                     U::ChannelUserTyping(x) => Some(Ev::Typing(chat_key(PeerId::channel_unchecked(x.channel_id)), chat_key(PeerId::from(x.from_id)), typing(&x.action))),
