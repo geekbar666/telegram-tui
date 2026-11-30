@@ -20,8 +20,7 @@ fn library() -> Result<libloading::Library, String> {
 }
 
 fn ffmpeg() -> String {
-    let local = format!("{}/.local/bin/ffmpeg", std::env::var("HOME").unwrap_or_default());
-    if Path::new(&local).exists() { local } else { "ffmpeg".into() }
+    crate::sys::ffmpeg().unwrap_or("ffmpeg").to_string()
 }
 
 /// all frames at w×h on a black background, at most `max_fps` (frames are skipped evenly)

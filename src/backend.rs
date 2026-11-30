@@ -765,9 +765,7 @@ pub async fn run(client: Client, mut rx: UnboundedReceiver<Cmd>, tx: UnboundedSe
                             let b = download(&client, &dl).await?;
                             std::fs::write(&path, b).map_err(InvocationError::Io)?;
                         }
-                        let player = if std::process::Command::new("sh").args(["-c", "command -v mpv"]).output().is_ok_and(|o| o.status.success()) { "mpv" } else { "xdg-open" };
-                        let _ = std::process::Command::new(player).arg(&path)
-                            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+                        crate::sys::open(&path);
                         let _ = tx.send(Ev::Status("opened image".into()));
                     }
                     Cmd::Video(src, dl) => {

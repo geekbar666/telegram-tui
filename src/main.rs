@@ -5,6 +5,7 @@
 mod backend;
 mod tgs;
 mod calls;
+mod sys;
 use calls::{CallIn, CallState, CallUi};
 
 use std::{
@@ -88,10 +89,7 @@ impl Anim {
     }
 }
 
-fn ffmpeg_bin() -> Option<String> {
-    ["ffmpeg".to_string(), format!("{}/.local/bin/ffmpeg", std::env::var("HOME").unwrap_or_default())]
-        .into_iter().find(|p| std::process::Command::new(p).arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()))
-}
+fn ffmpeg_bin() -> Option<String> { sys::ffmpeg().map(String::from) }
 
 /// every frame of a short clip (video sticker), keeping transparency → black (libvpx keeps webm alpha)
 fn decode_all(path: &std::path::Path, w: u32, h: u32) -> Option<(Vec<DynamicImage>, f64)> {
@@ -120,9 +118,7 @@ fn decode_all(path: &std::path::Path, w: u32, h: u32) -> Option<(Vec<DynamicImag
 
 impl Player {
     fn start(path: &std::path::Path, w: u32, h: u32, enc: Option<(Picker, u16, u16)>) -> Option<Player> {
-        let ffmpeg = ["ffmpeg", &format!("{}/.local/bin/ffmpeg", std::env::var("HOME").unwrap_or_default())]
-            .into_iter().find(|p| std::process::Command::new(p).arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()))?
-            .to_string();
+        let ffmpeg = ffmpeg_bin()?;
         let mut child = std::process::Command::new(ffmpeg)
             .args(["-loglevel", "error", "-nostdin", "-stream_loop", "-1", "-re", "-i"]).arg(path)
             .args(["-an", "-vf", &format!("fps=12,scale={w}:{h}:flags=bilinear"), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
@@ -227,7 +223,7 @@ impl VoicePlay {
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null())
             .spawn().ok()?;
         let pcm = dec.stdout.take()?;
-        let play = std::process::Command::new("aplay").args(["-q", "-f", "S16_LE", "-r", "48000", "-c", "2", "-"])
+        let play = sys::pcm_player()?
             .stdin(std::process::Stdio::from(pcm)).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
             .spawn().ok()?;
         Some(VoicePlay { src: src.to_string(), started: std::time::Instant::now(), dur, kids: vec![dec, play] })
@@ -240,7 +236,7 @@ struct Sound { stop: Arc<std::sync::atomic::AtomicBool> }
 
 impl Sound {
     fn file(name: &str) -> PathBuf {
-        PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(format!(".local/share/telegram-tui/sounds/{name}.mp3"))
+        sys::data_dir().join(format!("sounds/{name}.mp3"))
     }
     fn play(name: &str, looped: bool) -> Option<Sound> {
         let path = Self::file(name);
@@ -270,7 +266,7 @@ impl Drop for Sound {
 /// Telegram Desktop's call icons (white symbol on black, ~/.local/share/telegram-tui/icons), drawn
 /// on black: inside a colored circle (call panel buttons) or bare (top-right controls)
 fn icon_image(name: &str, circle: Option<[u8; 3]>, tint: [u8; 3], px: u32) -> Option<DynamicImage> {
-    let path = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(format!(".local/share/telegram-tui/icons/{name}.png"));
+    let path = sys::data_dir().join(format!("icons/{name}.png"));
     let icon = image::open(path).ok()?.to_rgba8();
     let mut out = image::RgbImage::from_pixel(px, px, image::Rgb([0, 0, 0]));
     if let Some(c) = circle {
@@ -597,9 +593,10 @@ struct App {
     voice_want: Option<String>,
     voices: HashMap<String, Voice>,
     voice_hits: Vec<(Rect, String)>,
-    picked: Arc<Mutex<Option<String>>>,
+    /// what the file picker returned (Err = why there's no file: cancelled / no picker)
+    picked: Arc<Mutex<Option<Result<String, String>>>>,
     /// file chosen in the picker for a new profile photo
-    picked_photo: Arc<Mutex<Option<String>>>,
+    picked_photo: Arc<Mutex<Option<Result<String, String>>>>,
     plus_rect: Rect,
     plus_hover: bool,
     rule_ys: (Option<u16>, Vec<u16>),
@@ -960,13 +957,11 @@ impl App {
                         self.call_sel = if c.state == CallState::Ringing { 1 } else { 0 };
                     }
                     if c.state == CallState::Ringing && !was_ringing {
-                        let _ = std::process::Command::new("notify-send").args(["-a", "Telegram", "-u", "critical", "Incoming call", &c.name])
-                            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+                        sys::notify(&["-a", "Telegram", "-u", "critical", "Incoming call", &c.name]);
                     }
                     if c.state == CallState::Ended("missed".into()) && was_ringing {
                         let who = c.name.clone();
-                        let _ = std::process::Command::new("notify-send").args(["-a", "Telegram", "Missed call", &who])
-                            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+                        sys::notify(&["-a", "Telegram", "Missed call", &who]);
                         if self.current.as_deref() != Some(c.chat.as_str()) { self.unread.insert(c.chat.clone()); }
                     }
                     // sounds like Telegram: ring while ringing, a tone when connected, one when it ends
@@ -1043,19 +1038,17 @@ impl App {
     // ctrl+v / empty terminal paste: image (or copied image file) → attachment, text → input
     fn paste_clipboard(&mut self) {
         self.focus_input = true;
-        let run = |args: &[&str]| std::process::Command::new("wl-paste").args(args).output().ok()
-            .filter(|o| o.status.success()).map(|o| o.stdout);
-        let Some(types) = run(&["--list-types"]) else { self.status = "clipboard is empty".into(); return };
-        let types: Vec<String> = String::from_utf8_lossy(&types).lines().map(String::from).collect();
+        let types = sys::paste_types();
+        if types.is_empty() { self.status = "clipboard is empty (or no clipboard tool: wl-clipboard / xclip)".into(); return }
         if let Some(t) = types.iter().find(|t| *t == "image/png").or(types.iter().find(|t| t.starts_with("image/"))) {
-            if let Some(data) = run(&["--type", t]) {
+            if let Some(data) = sys::paste(t) {
                 let ext = t.trim_start_matches("image/").replace("jpeg", "jpg");
                 self.set_attach(Attach { name: format!("clipboard.{ext}"), mime: t.clone(), data });
                 return;
             }
         }
         if types.iter().any(|t| t == "text/uri-list") {
-            if let Some(list) = run(&["--type", "text/uri-list"]) {
+            if let Some(list) = sys::paste("text/uri-list") {
                 let list = String::from_utf8_lossy(&list).to_string();
                 if let Some(path) = list.lines().find_map(|l| l.trim().strip_prefix("file://")).map(percent_decode) {
                     match fs::read(&path) {
@@ -1075,8 +1068,8 @@ impl App {
                 }
             }
         }
-        match run(&["--no-newline"]) {
-            Some(t) if !t.is_empty() => { let t = String::from_utf8_lossy(&t).replace('\r', ""); self.ins(&t); }
+        match sys::paste_text() {
+            Some(t) if !t.is_empty() => { let t = t.replace('\r', ""); self.ins(&t); }
             _ => self.status = "nothing to paste".into(),
         }
     }
@@ -1182,13 +1175,12 @@ impl App {
         if dm.is_none() && !self.prefs.notify_groups { return; }
         let Some(m) = self.msgs.get(ch).and_then(|l| l.last()) else {
             // chat not loaded: still say something
-            let _ = std::process::Command::new("notify-send").args(["-a", "Telegram", &chat.name, "New message"]).spawn();
+            sys::notify(&["-a", "Telegram", &chat.name, "New message"]);
             return;
         };
         let title = if dm.is_some() { chat.name.clone() } else { format!("{} · {}", m.author, chat.name) };
         let body = if self.prefs.preview { trunc(&m.text, 200) } else { "New message".into() };
-        let _ = std::process::Command::new("notify-send").args(["-a", "Telegram", &title, &body])
-            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+        sys::notify(&["-a", "Telegram", &title, &body]);
     }
 
     fn open_settings(&mut self) {
@@ -1783,10 +1775,8 @@ impl App {
                 self.menu = None;
             }
             MItem::Copy => {
-                let ok = std::process::Command::new("wl-copy").arg("--").arg(if raw.is_empty() { &text } else { &raw })
-                    .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-                    .status().is_ok_and(|s| s.success());
-                self.status = if ok { "copied".into() } else { "couldn't copy (wl-copy)".into() };
+                let ok = sys::copy_text(if raw.is_empty() { &text } else { &raw });
+                self.status = if ok { "copied".into() } else { "couldn't copy".into() };
                 self.menu = None;
             }
             MItem::Delete => {
@@ -1889,9 +1879,7 @@ impl App {
             KeyCode::Backspace if p.entering => { p.text.pop(); }
             KeyCode::Char('u') if ctrl && p.entering => p.text.clear(),
             KeyCode::Char('v') if ctrl && p.entering => {
-                if let Ok(o) = std::process::Command::new("wl-paste").arg("--no-newline").output() {
-                    p.text.push_str(String::from_utf8_lossy(&o.stdout).trim());
-                }
+                if let Some(s) = sys::paste_text() { p.text.push_str(s.trim()); }
             }
             KeyCode::Char(c) if !ctrl && p.entering => p.text.push(c),
             _ => {}
@@ -1995,10 +1983,7 @@ impl App {
 
     fn open_external(&mut self, src: &str) {
         if let Some(Some(path)) = self.videos.get(src) {
-            let player = if std::process::Command::new("sh").args(["-c", "command -v mpv"]).output().is_ok_and(|o| o.status.success()) { "mpv" } else { "xdg-open" };
-            let _ = std::process::Command::new(player).arg(path)
-                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
-            self.status = "opened video".into();
+            self.status = if sys::open(&path.clone()) { "opened video".into() } else { "no app to open it (xdg-open)".into() };
             return;
         }
         if let Some(v) = self.vdls.get(src).cloned() { self.status = "opening video…".into(); let _ = self.cmd.send(Cmd::OpenImg(src.to_string(), v)); return; }
@@ -2540,8 +2525,16 @@ impl App {
         let full = area;
         let area = Rect { x: area.x + 1, width: area.width.saturating_sub(2), ..area };
         let w = area.width as usize;
-        if let Some(path) = self.picked.lock().ok().and_then(|mut p| p.take()) { self.attach_file(&path); }
-        if let Some(path) = self.picked_photo.lock().ok().and_then(|mut p| p.take()) { self.set_photo(&path); }
+        match self.picked.lock().ok().and_then(|mut p| p.take()) {
+            Some(Ok(path)) => self.attach_file(&path),
+            Some(Err(e)) if e != "cancelled" => self.status = e,
+            _ => {}
+        }
+        match self.picked_photo.lock().ok().and_then(|mut p| p.take()) {
+            Some(Ok(path)) => self.set_photo(&path),
+            Some(Err(e)) => if let Some(s) = self.settings.as_mut() { s.msg = if e == "cancelled" { String::new() } else { e }; },
+            None => {}
+        }
         let (in_rows, in_cursor) = self.input_rows(w.saturating_sub(4));
         let in_h = (in_rows.len() as u16).clamp(1, 5);
         let [title, rule1, body, rule2, input] = Layout::vertical([
@@ -3452,7 +3445,7 @@ mod video_tests {
     #[test]
     fn player_makes_frames() {
         let clip = std::env::temp_dir().join("telegram-tui-test.mp4");
-        let ffmpeg = format!("{}/.local/bin/ffmpeg", std::env::var("HOME").unwrap());
+        let ffmpeg = "ffmpeg";
         let ok = std::process::Command::new(&ffmpeg).args(["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25", "-t", "2", "-pix_fmt", "yuv420p"]).arg(&clip).status();
         if !ok.is_ok_and(|s| s.success()) { eprintln!("no ffmpeg, skipping"); return; }
         let p = super::Player::start(&clip, 160, 120, None).expect("ffmpeg starts");
@@ -3588,25 +3581,11 @@ mod presence_tests {
     }
 }
 
-/// yazi as a file picker in its own floating foot window (Hyprland rule "file-picker"); the app keeps running.
-/// The chosen path lands in `out`.
-fn spawn_picker(out: Arc<Mutex<Option<String>>>, title: &'static str) {
+/// pick a file on a thread with whatever the system has (see `sys::pick_file`); the app keeps running.
+/// The result lands in `out`.
+fn spawn_picker(out: Arc<Mutex<Option<Result<String, String>>>>, title: &'static str) {
     std::thread::spawn(move || {
-        let title_arg = format!("--title={title}");
-        let pick = std::env::temp_dir().join(format!("telegram-tui-pick-{}", std::process::id()));
-        let _ = fs::remove_file(&pick);
-        let home = std::env::var("HOME").unwrap_or_default();
-        let yazi = if std::path::Path::new(&format!("{home}/.local/bin/yazi")).exists() { format!("{home}/.local/bin/yazi") } else { "yazi".into() };
-        let chooser = format!("--chooser-file={}", pick.display());
-        let run = |term: &str| std::process::Command::new(term)
-            .args(["--app-id=file-picker", title_arg.as_str(), "-W", "120x32", "-e", &yazi, &chooser, &home])
-            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-            .status().is_ok_and(|s| s.success());
-        // footclient (the foot server) first, plain foot if no server is running
-        if !run("footclient") { let _ = run("foot"); }
-        if let Some(path) = fs::read_to_string(&pick).ok().and_then(|t| t.lines().next().map(String::from)).filter(|p| !p.is_empty()) {
-            if let Ok(mut p) = out.lock() { *p = Some(path); }
-        }
-        let _ = fs::remove_file(&pick);
+        let r = sys::pick_file(title);
+        if let Ok(mut p) = out.lock() { *p = Some(r); }
     });
 }

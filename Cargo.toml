@@ -2,7 +2,7 @@
 name = "telegram-tui"
 version = "0.1.0"
 edition = "2024"
-description = "A small black & white Telegram client for the terminal"
+description = "Simple Telegram TUI for low-performance systems"
 license = "MIT"
 repository = "https://github.com/geekbar666/telegram-tui"
 
@@ -23,6 +23,7 @@ flate2 = "1.1.11"
 ntgcalls = "=4.0.0-beta01"
 ntgcalls-sys = "=4.0.0-beta01"
 rand = "0.10.4"
+ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "file_chooser"] }
 
 [patch.crates-io]
 grammers-client = { path = "vendor/grammers-client" }
