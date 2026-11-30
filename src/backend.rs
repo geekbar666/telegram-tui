@@ -134,6 +134,8 @@ pub enum Ev {
     Privacy([u8; 2]),
     Sessions(Vec<SessionInfo>),
     LoggedOut,
+    /// a line for the open Settings page (e.g. "profile photo updated")
+    SettingsMsg(String),
 }
 
 pub enum Cmd {
@@ -156,6 +158,8 @@ pub enum Cmd {
     SaveName(String, String),
     SaveUsername(String),
     SaveBio(String),
+    /// new profile photo (image file bytes, already JPEG)
+    SetPhoto(Vec<u8>),
     GetPrivacy,
     SetPrivacy(u8, u8),
     Sessions,
@@ -627,6 +631,37 @@ pub async fn run(client: Client, mut rx: UnboundedReceiver<Cmd>, tx: UnboundedSe
                         client.invoke(&tl::functions::account::UpdateProfile { first_name: None, last_name: None, about: Some(bio) }).await?;
                         let _ = tx.send(Ev::Status("bio saved".into()));
                         if let Some(me) = me_info(&client).await { let _ = tx.send(Ev::Me(me)); }
+                    }
+                    Cmd::SetPhoto(jpeg) => {
+                        let _ = tx.send(Ev::SettingsMsg("uploading profile photo…".into()));
+                        let len = jpeg.len();
+                        let up = client.upload_stream(&mut io::Cursor::new(jpeg), len, "photo.jpg".into()).await
+                            .map_err(|e| InvocationError::Io(e))?;
+                        client.invoke(&tl::functions::photos::UploadProfilePhoto {
+                            fallback: false, bot: None, file: Some(up.raw), video: None, video_start_ts: None, video_emoji_markup: None,
+                        }).await?;
+                        let _ = tx.send(Ev::SettingsMsg("profile photo updated".into()));
+                        // fresh "me" (new photo id), then replace our picture everywhere (small + big) and in the disk cache
+                        if let Some(me) = me_info(&client).await {
+                            let peer = me.peer.clone();
+                            let small = me.key.clone();
+                            let big = small.replacen("av:", "avbig:", 1);
+                            let _ = tx.send(Ev::Me(me));
+                            for (key, is_big) in [(small, false), (big, true)] {
+                                if let Ok(Some(photo)) = peer.photo(is_big).await {
+                                    let mut it = client.iter_download(&photo);
+                                    let mut bytes = vec![];
+                                    while let Ok(Some(c)) = it.next().await { bytes.extend(c); }
+                                    if let Some(img) = tokio::task::spawn_blocking(move || image::load_from_memory(&bytes).ok().map(round)).await.ok().flatten() {
+                                        let dir = cache_dir().join("avatars");
+                                        let file = dir.join(format!("{}.png", key.replace([':', '/'], "_")));
+                                        let _ = std::fs::create_dir_all(&dir);
+                                        if img.save(&file).is_ok() { let _ = std::fs::write(file.with_extension("id"), photo_id(&peer).map(|i| i.to_string()).unwrap_or_default()); }
+                                        let _ = tx.send(Ev::Img(key, Some(img)));
+                                    }
+                                }
+                            }
+                        }
                     }
                     Cmd::SaveUsername(u) => {
                         client.invoke(&tl::functions::account::UpdateUsername { username: u }).await?;

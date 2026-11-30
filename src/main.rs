@@ -196,7 +196,7 @@ impl Prefs {
 enum Page { Main, Account, Notify, Privacy, Sessions, Chat, Advanced, LogOut }
 
 #[derive(Clone)]
-enum Act { Nav(Page), Toggle(u8), Edit(u8), Cycle(u8), EndSession(i64), Clear, LogOut, Info }
+enum Act { Nav(Page), Toggle(u8), Edit(u8), Cycle(u8), EndSession(i64), Clear, LogOut, Info, Photo }
 
 struct Item { label: String, value: String, act: Act }
 
@@ -598,6 +598,8 @@ struct App {
     voices: HashMap<String, Voice>,
     voice_hits: Vec<(Rect, String)>,
     picked: Arc<Mutex<Option<String>>>,
+    /// file chosen in the picker for a new profile photo
+    picked_photo: Arc<Mutex<Option<String>>>,
     plus_rect: Rect,
     plus_hover: bool,
     rule_ys: (Option<u16>, Vec<u16>),
@@ -639,7 +641,7 @@ impl App {
             sel: 0, off: 0, focus_input: false, input: String::new(), scroll: 0,
             status: "connecting…".into(), cmd, quit: false,
             body: Rect::default(), side: Rect::default(), loading_older: HashSet::new(), no_more: HashSet::new(),
-            grew: false, last_total: 0, picker, imgs: HashMap::new(), protos: HashMap::new(), img_hits: vec![], loading_imgs: HashSet::new(), dls: HashMap::new(), vdls: HashMap::new(), reload_pending: false, attach: None, cursor: 0, popup: None, profile: None, menu: None, call: None, calls: None, call_sel: 1, call_hits: vec![], call_popup: Rect::default(), call_open: false, ring: None, sfx: None, panel_hits: vec![], editing: None, read_out: HashMap::new(), presence: HashMap::new(), typing: HashMap::new(), sent_typing: None, voice: None, voice_want: None, voices: HashMap::new(), voice_hits: vec![], picked: Arc::new(Mutex::new(None)), plus_rect: Rect::default(), plus_hover: false, rule_ys: (None, vec![]), err: None, viewer: None, msg_hits: vec![], reply_to: None, settings: None, prefs: Prefs::load(), me: None, privacy: None, sessions: None, logged_out: false, settings_row: Rect::default(), people: HashMap::new(), scaled: HashMap::new(), players: HashMap::new(), anims: HashMap::new(), vqueue: Default::default(), vflight: HashSet::new(), videos: HashMap::new(), img_tries: HashMap::new(), person_hits: vec![], invites: HashMap::new(), card_hits: vec![], popup_hits: vec![], select_chat: None,
+            grew: false, last_total: 0, picker, imgs: HashMap::new(), protos: HashMap::new(), img_hits: vec![], loading_imgs: HashSet::new(), dls: HashMap::new(), vdls: HashMap::new(), reload_pending: false, attach: None, cursor: 0, popup: None, profile: None, menu: None, call: None, calls: None, call_sel: 1, call_hits: vec![], call_popup: Rect::default(), call_open: false, ring: None, sfx: None, panel_hits: vec![], editing: None, read_out: HashMap::new(), presence: HashMap::new(), typing: HashMap::new(), sent_typing: None, voice: None, voice_want: None, voices: HashMap::new(), voice_hits: vec![], picked: Arc::new(Mutex::new(None)), picked_photo: Arc::new(Mutex::new(None)), plus_rect: Rect::default(), plus_hover: false, rule_ys: (None, vec![]), err: None, viewer: None, msg_hits: vec![], reply_to: None, settings: None, prefs: Prefs::load(), me: None, privacy: None, sessions: None, logged_out: false, settings_row: Rect::default(), people: HashMap::new(), scaled: HashMap::new(), players: HashMap::new(), anims: HashMap::new(), vqueue: Default::default(), vflight: HashSet::new(), videos: HashMap::new(), img_tries: HashMap::new(), person_hits: vec![], invites: HashMap::new(), card_hits: vec![], popup_hits: vec![], select_chat: None,
         }
     }
 
@@ -998,6 +1000,7 @@ impl App {
                 if let Some(msg) = self.msgs.get_mut(&ch).and_then(|l| l.iter_mut().find(|x| x.id == id)) { msg.reactions = list; }
             }
             Ev::Me(me) => self.me = Some(me),
+            Ev::SettingsMsg(m) => { if let Some(s) = self.settings.as_mut() { s.msg = m; } }
             Ev::Privacy(p) => self.privacy = Some(p),
             Ev::Sessions(s) => self.sessions = Some(s),
             Ev::LoggedOut => { self.logged_out = true; self.quit = true; }
@@ -1213,6 +1216,7 @@ impl App {
                     it("Username", me.map(|m| if m.username.is_empty() { "none".into() } else { format!("@{}", m.username) }).unwrap_or_default(), Act::Edit(1)),
                     it("Bio", me.map(|m| if m.bio.is_empty() { "none".into() } else { m.bio.clone() }).unwrap_or_default(), Act::Edit(2)),
                     it("Phone", me.map(|m| m.phone.clone()).unwrap_or_default(), Act::Info),
+                    it("Profile photo", "change…".into(), Act::Photo),
                 ]
             }
             Page::Notify => vec![
@@ -1298,6 +1302,10 @@ impl App {
                     s.confirm = Some(h);
                     s.msg = "press Enter again to end this session (log that device out)".into();
                 }
+            }
+            Act::Photo => {
+                s.msg = "choose a picture in the file picker…".into();
+                spawn_picker(Arc::clone(&self.picked_photo), "Choose a profile photo");
             }
             Act::Clear => {
                 let _ = fs::remove_dir_all(backend_cache_dir());
@@ -1471,25 +1479,22 @@ impl App {
     }
 
     /// the + button: a normal desktop file-picker window; the chat keeps running meanwhile
-    fn pick_file(&mut self) {
-        // yazi is the file picker: its own floating window (Hyprland rule "file-picker"), the chat keeps running
-        let out = Arc::clone(&self.picked);
+    fn pick_file(&mut self) { spawn_picker(Arc::clone(&self.picked), "Send a file"); }
+
+    /// a picked picture becomes the profile photo: square crop from the middle, max 1280 px, JPEG (done off the UI thread)
+    fn set_photo(&mut self, path: &str) {
+        let (cmd, path) = (self.cmd.clone(), path.to_string());
+        if let Some(s) = self.settings.as_mut() { s.msg = "preparing photo…".into(); }
         std::thread::spawn(move || {
-            let pick = std::env::temp_dir().join(format!("telegram-tui-pick-{}", std::process::id()));
-            let _ = fs::remove_file(&pick);
-            let home = std::env::var("HOME").unwrap_or_default();
-            let yazi = if std::path::Path::new(&format!("{home}/.local/bin/yazi")).exists() { format!("{home}/.local/bin/yazi") } else { "yazi".into() };
-            let chooser = format!("--chooser-file={}", pick.display());
-            let run = |term: &str| std::process::Command::new(term)
-                .args(["--app-id=file-picker", "--title=Send a file", "-W", "120x32", "-e", &yazi, &chooser, &home])
-                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-                .status().is_ok_and(|s| s.success());
-            // footclient (the foot server) first, plain foot if no server is running
-            if !run("footclient") { let _ = run("foot"); }
-            if let Some(path) = fs::read_to_string(&pick).ok().and_then(|t| t.lines().next().map(String::from)).filter(|p| !p.is_empty()) {
-                if let Ok(mut p) = out.lock() { *p = Some(path); }
+            let Ok(img) = image::open(&path) else { return };
+            let (w, h) = (img.width(), img.height());
+            let side = w.min(h);
+            let mut sq = img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
+            if side > 1280 { sq = sq.resize_exact(1280, 1280, image::imageops::FilterType::Lanczos3); }
+            let mut jpeg = Vec::new();
+            if sq.to_rgb8().write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).is_ok() {
+                let _ = cmd.send(Cmd::SetPhoto(jpeg));
             }
-            let _ = fs::remove_file(&pick);
         });
     }
 
@@ -2536,6 +2541,7 @@ impl App {
         let area = Rect { x: area.x + 1, width: area.width.saturating_sub(2), ..area };
         let w = area.width as usize;
         if let Some(path) = self.picked.lock().ok().and_then(|mut p| p.take()) { self.attach_file(&path); }
+        if let Some(path) = self.picked_photo.lock().ok().and_then(|mut p| p.take()) { self.set_photo(&path); }
         let (in_rows, in_cursor) = self.input_rows(w.saturating_sub(4));
         let in_h = (in_rows.len() as u16).clamp(1, 5);
         let [title, rule1, body, rule2, input] = Layout::vertical([
@@ -3648,4 +3654,27 @@ mod presence_tests {
         app.on_event(Ev::ChatGone("5".into()));
         assert!(app.dms.is_empty() && app.current.is_none());
     }
+}
+
+/// yazi as a file picker in its own floating foot window (Hyprland rule "file-picker"); the app keeps running.
+/// The chosen path lands in `out`.
+fn spawn_picker(out: Arc<Mutex<Option<String>>>, title: &'static str) {
+    std::thread::spawn(move || {
+        let title_arg = format!("--title={title}");
+        let pick = std::env::temp_dir().join(format!("telegram-tui-pick-{}", std::process::id()));
+        let _ = fs::remove_file(&pick);
+        let home = std::env::var("HOME").unwrap_or_default();
+        let yazi = if std::path::Path::new(&format!("{home}/.local/bin/yazi")).exists() { format!("{home}/.local/bin/yazi") } else { "yazi".into() };
+        let chooser = format!("--chooser-file={}", pick.display());
+        let run = |term: &str| std::process::Command::new(term)
+            .args(["--app-id=file-picker", title_arg.as_str(), "-W", "120x32", "-e", &yazi, &chooser, &home])
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .status().is_ok_and(|s| s.success());
+        // footclient (the foot server) first, plain foot if no server is running
+        if !run("footclient") { let _ = run("foot"); }
+        if let Some(path) = fs::read_to_string(&pick).ok().and_then(|t| t.lines().next().map(String::from)).filter(|p| !p.is_empty()) {
+            if let Ok(mut p) = out.lock() { *p = Some(path); }
+        }
+        let _ = fs::remove_file(&pick);
+    });
 }
