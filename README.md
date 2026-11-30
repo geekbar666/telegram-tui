@@ -14,3 +14,7 @@ Build: `cargo build --release && install -m755 target/release/telegram-tui ~/.lo
 Needs at runtime: ffmpeg, librlottie0-1, aplay, wl-clipboard, yazi + foot (file picker), notify-send.
 First run asks for an api_id/api_hash from https://my.telegram.org. Config: `~/.config/telegram-tui`
 (login session, never commit it), cache: `~/.cache/telegram-tui`.
+
+## License
+
+MIT, see [LICENSE](LICENSE). `vendor/grammers-client` is a patched copy of [grammers](https://github.com/Lonami/grammers) (MIT OR Apache-2.0, license files included there).
