@@ -204,11 +204,11 @@ struct SettingsUi { page: Page, sel: usize, edit: Option<(u8, String)>, msg: Str
 
 const PRIVACY: [&str; 3] = ["Everybody", "My Contacts", "Nobody"];
 
-/// right-click menu on a message
+/// right-click menu on a message (or on a chat in the sidebar: `msg` is then the chat id)
 struct Menu { x: u16, y: u16, msg: String, sel: usize, confirm: bool, rect: Rect, items: Vec<MItem> }
 
 #[derive(Clone, PartialEq)]
-enum MItem { Reply, Edit, React, Copy, Delete, Emoji(&'static str) }
+enum MItem { Reply, Edit, React, Copy, Delete, Emoji(&'static str), DeleteChat, DeleteBoth, Leave(&'static str) }
 
 const REACTIONS: [&str; 7] = ["👍", "❤️", "😂", "😮", "😢", "🔥", "👎"];
 
@@ -924,6 +924,21 @@ impl App {
                     Some(Some(InvInfo { name, members, online, id, kind })) => Inv::Ok { name, members, online, gid: id.unwrap_or_default(), kind },
                 };
                 self.invites.insert(code, inv);
+            }
+            Ev::ChatGone(id) => {
+                let key = self.sel_key();
+                self.dms.retain(|c| c.id != id);
+                for g in self.guilds.iter_mut() { g.chans.retain(|c| c.id != id); }
+                self.msgs.remove(&id);
+                self.unread.remove(&id);
+                if self.current.as_deref() == Some(id.as_str()) {
+                    self.current = None;
+                    self.title.clear();
+                    self.reply_to = None;
+                    self.editing = None;
+                    self.vqueue.clear();
+                }
+                self.restore_sel(key);
             }
             Ev::Joined(name, id) => {
                 self.status = format!("joined {name}");
@@ -1715,6 +1730,13 @@ impl App {
 
     fn menu_activate(&mut self) {
         let Some(menu) = self.menu.as_mut() else { return };
+        if let Some(item @ (MItem::DeleteChat | MItem::DeleteBoth | MItem::Leave(_))) = menu.items.get(menu.sel).cloned() {
+            if !menu.confirm { menu.confirm = true; return; }
+            let id = menu.msg.clone();
+            self.menu = None;
+            if let Some(pref) = self.pref_of(&id) { let _ = self.cmd.send(Cmd::DeleteChat(id, pref, item == MItem::DeleteBoth)); }
+            return;
+        }
         let Some(ch) = self.current.clone() else { self.menu = None; return };
         let msg = self.msgs.get(&ch).and_then(|l| l.iter().find(|x| x.id == menu.msg))
             .map(|x| (x.author.clone(), x.raw_text.clone(), x.text.clone(), x.reactions.clone()));
@@ -1767,6 +1789,7 @@ impl App {
                 if let Some(pref) = self.pref_of(&ch) { let _ = self.cmd.send(Cmd::Delete(ch, pref, id)); }
                 self.menu = None;
             }
+            MItem::DeleteChat | MItem::DeleteBoth | MItem::Leave(_) => {} // handled above
         }
     }
 
@@ -1779,6 +1802,12 @@ impl App {
             MItem::Delete if menu.confirm => "Delete? click again".into(),
             MItem::Delete => "Delete".into(),
             MItem::Emoji(e) => e.to_string(),
+            MItem::DeleteChat if menu.confirm => "Delete chat? click again".into(),
+            MItem::DeleteChat => "Delete chat".into(),
+            MItem::DeleteBoth if menu.confirm => "Delete for both? click again".into(),
+            MItem::DeleteBoth => "Delete for both".into(),
+            MItem::Leave(k) if menu.confirm => format!("Leave {k}? click again"),
+            MItem::Leave(k) => format!("Leave {k}"),
         }).collect()
     }
 
@@ -1801,7 +1830,7 @@ impl App {
         f.render_widget(ratatui::widgets::Clear, rect);
         let lines: Vec<Line> = labels.iter().enumerate().map(|(i, l)| {
             let text = format!(" {l:<width$} ", width = w as usize - 4);
-            let danger = menu.items.get(i) == Some(&MItem::Delete);
+            let danger = matches!(menu.items.get(i), Some(MItem::Delete | MItem::DeleteChat | MItem::DeleteBoth | MItem::Leave(_)));
             let st = if i == menu.sel { Style::new().add_modifier(Modifier::REVERSED) }
                 else if danger { Style::new().add_modifier(Modifier::BOLD) } else { Style::new() };
             Line::styled(text, st)
@@ -2029,6 +2058,23 @@ impl App {
             return;
         }
         if let (MouseEventKind::Down(MouseButton::Right), None, None, None) = (m.kind, &self.popup, &self.profile, &self.settings) {
+            if inside(self.side) {
+                // right-click a chat in the list → Delete / Leave, like Telegram
+                let i = self.off + (m.row - self.side.y) as usize;
+                let hit = match self.rows().get(i) {
+                    Some(&Row::Dm(d)) => Some((self.dms[d].id.clone(), vec![MItem::DeleteChat, MItem::DeleteBoth])),
+                    Some(&Row::Chan(g, c)) => {
+                        let kind = if self.guilds[g].id == "channels" { "channel" } else { "group" };
+                        Some((self.guilds[g].chans[c].id.clone(), vec![MItem::Leave(kind)]))
+                    }
+                    _ => None,
+                };
+                if let Some((id, items)) = hit {
+                    self.sel = i;
+                    self.menu = Some(Menu { x: m.column, y: m.row, msg: id, sel: 0, confirm: false, rect: Rect::default(), items });
+                }
+                return;
+            }
             if let Some(id) = self.msg_hits.iter().find(|h| inside(h.0)).map(|h| h.1.clone()) {
                 let mine = self.current.as_ref().and_then(|c| self.msgs.get(c)).and_then(|l| l.iter().find(|x| x.id == id)).is_some_and(|x| x.out);
                 let mut items = vec![MItem::Reply];
@@ -3570,5 +3616,36 @@ mod presence_tests {
         let b = term.backend().buffer().clone();
         let row: String = (0..b.area.width).map(|x| b[(x, 1)].symbol().to_string()).collect();
         assert!(row.contains("Sam  online"));
+    }
+
+    #[test]
+    fn right_click_chat_list_deletes() {
+        use grammers_client::session::types::{PeerAuth, PeerId, PeerRef};
+        let (tx, mut rx) = unbounded_channel();
+        let mut app = App::new(tx, Picker::halfblocks());
+        let pref = PeerRef { id: PeerId::user(5).unwrap(), auth: PeerAuth::default() };
+        app.dms.push(Chan { id: "5".into(), name: "sam".into(), pref });
+        app.dms_open = true;
+        app.current = Some("5".into());
+        app.msgs.insert("5".into(), vec![]);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 20)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let side = app.side;
+        // row 1 of the list = the DM
+        app.on_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Right), column: side.x + 3, row: side.y + 1, modifiers: KeyModifiers::NONE });
+        let m = app.menu.as_ref().expect("menu opens");
+        assert!(m.items == vec![MItem::DeleteChat, MItem::DeleteBoth]);
+        term.draw(|f| app.draw(f)).unwrap();
+        // first click asks, second deletes
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.menu.as_ref().is_some_and(|m| m.confirm));
+        while rx.try_recv().is_ok() {}
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.menu.is_none());
+        let mut sent = false;
+        while let Ok(c) = rx.try_recv() { if let Cmd::DeleteChat(id, _, both) = c { assert_eq!(id, "5"); assert!(!both); sent = true; } }
+        assert!(sent);
+        app.on_event(Ev::ChatGone("5".into()));
+        assert!(app.dms.is_empty() && app.current.is_none());
     }
 }

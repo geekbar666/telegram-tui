@@ -8,7 +8,7 @@ use grammers_client::{
     media::{Document, Media, Photo, PhotoSize},
     message::{InputMessage, Message},
     peer::Peer,
-    session::types::{PeerId, PeerRef},
+    session::types::{PeerId, PeerKind, PeerRef},
     tl,
     update::Update,
 };
@@ -117,6 +117,8 @@ pub enum Ev {
     /// None = not a joinable chat (a user/bot link), Some(None) = invalid invite
     Invite(String, Option<Option<InvInfo>>),
     Joined(String, Option<String>),
+    /// chat deleted / left: drop it from the list
+    ChatGone(String),
     Call(Option<crate::calls::CallUi>),
     CallGone,
     Profile(String, ProfileInfo),
@@ -140,6 +142,8 @@ pub enum Cmd {
     FetchBefore(String, PeerRef, i32),
     Send(String, PeerRef, String, Option<Attach>, Option<i32>),
     Delete(String, PeerRef, i32),
+    /// delete a chat from the list (DMs: true = for both sides too; groups/channels: leave)
+    DeleteChat(String, PeerRef, bool),
     Edit(String, PeerRef, i32, String),
     React(PeerRef, i32, Option<String>),
     Typing(PeerRef),
@@ -579,6 +583,19 @@ pub async fn run(client: Client, mut rx: UnboundedReceiver<Cmd>, tx: UnboundedSe
                         client.delete_messages(pref, &[id]).await?;
                         let _ = tx.send(Ev::Deleted(Some(key), vec![id.to_string()]));
                         let _ = tx.send(Ev::Status("message deleted".into()));
+                    }
+                    Cmd::DeleteChat(key, pref, revoke) => {
+                        let hist = |revoke| tl::functions::messages::DeleteHistory { just_clear: false, revoke, peer: pref.into(), max_id: 0, min_date: None, max_date: None };
+                        match pref.id.kind() {
+                            PeerKind::User => { client.invoke(&hist(revoke)).await?; }
+                            PeerKind::Chat => {
+                                // leave, then clear it from our side (like Telegram's "Delete and leave")
+                                client.delete_dialog(pref).await?;
+                                let _ = client.invoke(&hist(false)).await;
+                            }
+                            _ => client.delete_dialog(pref).await?,
+                        }
+                        let _ = tx.send(Ev::ChatGone(key));
                     }
                     Cmd::Send(key, pref, text, attach, reply) => {
                         let mut msg = InputMessage::new().text(text).reply_to(reply);
