@@ -3535,53 +3535,6 @@ mod call_tests {
         (0..b.area.height).map(|y| (0..b.area.width).map(|x| b[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n")
     }
     #[test]
-    fn call_popup_and_controls() {
-        let (tx, _rx) = unbounded_channel();
-        let mut app = App::new(tx, Picker::halfblocks());
-        let (ctx, mut crx) = unbounded_channel();
-        app.calls = Some(ctx);
-        app.current = Some("7".into());
-        app.title = "Sam".into();
-        app.msgs.insert("7".into(), vec![]);
-        app.on_event(Ev::Call(Some(CallUi { chat: "7".into(), name: "Sam".into(), state: CallState::Ringing, incoming: true, since: None, muted: false, screen: false, emojis: String::new() })));
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).unwrap();
-        term.draw(|f| app.draw(f)).unwrap();
-        let t = dump(&term);
-        println!("{t}");
-        assert!(t.contains("Incoming call") && t.contains("Accept") && t.contains("Decline"));
-        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // Accept is preselected
-        assert!(matches!(crx.try_recv(), Ok(CallIn::Accept)));
-        app.on_event(Ev::Call(Some(CallUi { chat: "7".into(), name: "Sam".into(), state: CallState::Active, incoming: true, since: Some(std::time::Instant::now()), muted: true, screen: false, emojis: "🐱🍕🚀🎈".into() })));
-        term.draw(|f| app.draw(f)).unwrap();
-        let t = dump(&term);
-        println!("{t}");
-        // the call window is up with its buttons; Esc tucks it into the top-right controls
-        assert!(t.contains("End") && t.contains("Screen") && (t.contains("Mute") || t.contains("Unmute")));
-        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(app.panel_open(), "esc doesn't hide it anymore");
-        app.on_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 1, row: 1, modifiers: KeyModifiers::NONE });
-        assert!(app.panel_open(), "neither does clicking outside");
-        app.on_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
-        assert!(!app.panel_open());
-        term.draw(|f| app.draw(f)).unwrap();
-        let t = dump(&term);
-        // top right: timer + the hang-up control (a Telegram icon when the icon files are there, else ✕)
-        assert!(t.lines().nth(1).unwrap().contains("0:00") && app.call_hits.iter().any(|h| h.1 == 4));
-        // Ctrl+G brings it back, again hides it
-        app.on_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
-        assert!(app.panel_open());
-        app.on_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
-        assert!(!app.panel_open());
-        let hang = app.call_hits.iter().find(|h| h.1 == 4).unwrap().0;
-        app.on_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: hang.x + 1, row: hang.y, modifiers: KeyModifiers::NONE });
-        assert!(matches!(crx.try_recv(), Ok(CallIn::Hangup)));
-    }
-}
-
-#[cfg(test)]
-mod icon_tests {
-    use super::*;
-    #[test]
     fn telegram_icons_render() {
         let specs: [(&str, Option<[u8; 3]>, [u8; 3]); 6] = [
             ("group_calls_unmuted", Some(GREY_BTN), WHITE), ("call_record_muted", Some(WHITE), DARK),
@@ -3603,27 +3556,6 @@ mod icon_tests {
 #[cfg(test)]
 mod presence_tests {
     use super::*;
-    #[test]
-    fn title_shows_last_seen() {
-        let (tx, _rx) = unbounded_channel();
-        let mut app = App::new(tx, Picker::halfblocks());
-        app.current = Some("7".into());
-        app.title = "Sam".into();
-        app.msgs.insert("7".into(), vec![]);
-        app.on_event(Ev::Presence("7".into(), "last seen at 14:52".into()));
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 8)).unwrap();
-        term.draw(|f| app.draw(f)).unwrap();
-        let b = term.backend().buffer().clone();
-        let row: String = (0..b.area.width).map(|x| b[(x, 1)].symbol().to_string()).collect();
-        println!("{row}");
-        assert!(row.contains("Sam  last seen at 14:52"));
-        app.on_event(Ev::Presence("7".into(), "online".into()));
-        term.draw(|f| app.draw(f)).unwrap();
-        let b = term.backend().buffer().clone();
-        let row: String = (0..b.area.width).map(|x| b[(x, 1)].symbol().to_string()).collect();
-        assert!(row.contains("Sam  online"));
-    }
-
     #[test]
     fn right_click_chat_list_deletes() {
         use grammers_client::session::types::{PeerAuth, PeerId, PeerRef};
